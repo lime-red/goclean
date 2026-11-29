@@ -84,7 +84,33 @@ flowchart LR
 
 ### Requirements
 - **macOS 15.0+** (Apple Silicon or Intel)
-- **Xcode 16+** / Swift 6 toolchain
+- **Full Xcode 26+** (Swift 6.2+), selected as the active developer directory
+
+> [!IMPORTANT]
+> The standalone **Command Line Tools are not enough**. They lack XCTest (needed by `swift test`) and the
+> SwiftUI macro plugins (needed to build the app). With only the Command Line Tools installed you'll see errors like:
+>
+> ```text
+> unable to resolve module dependency: 'XCTest'
+> external macro implementation type 'SwiftUIMacros.StateMacro' could not be found for macro 'State()'
+> ```
+>
+> followed by a cascade of `cannot assign to property: 'self' is immutable` errors. Older Xcode releases (e.g. 16.4 /
+> Swift 6.1) also fail, with a `non-sendable result type 'QLThumbnailRepresentation'` error in `QuickLookHelper.swift`.
+
+To install and select Xcode:
+
+```bash
+# Install Xcode from the App Store, launch it once to finish setup, then:
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -license accept
+
+xcode-select -p   # should print /Applications/Xcode.app/Contents/Developer
+```
+
+> [!TIP]
+> Short on disk space (Xcode needs well over 10 GB)? Skip the local build and download a prebuilt app instead. See
+> [Prebuilt App from CI](#prebuilt-app-from-ci) below.
 
 ### Build, Test & Launch
 
@@ -103,6 +129,31 @@ swift test
 open build/GoClean.app
 ```
 
+### Prebuilt App from CI
+
+Every push and pull request runs the [Build workflow](.github/workflows/build.yml) on a GitHub-hosted macOS runner. It runs the
+tests and uploads a universal (arm64 + x86_64) `GoClean.app`, zipped, as a run artifact.
+
+```bash
+# Download the latest successful build from main using the GitHub CLI
+gh run download -R codzze/goclean \
+  "$(gh run list -R codzze/goclean -w Build -b main -s success -L 1 --json databaseId -q '.[0].databaseId')"
+unzip GoClean-*/GoClean.zip
+open GoClean.app
+```
+
+You can also download the artifact from the run's page on the **Actions** tab.
+
+> [!NOTE]
+> CI builds are **ad-hoc signed**, not notarized with an Apple Developer ID. An app downloaded with `gh` opens normally.
+> If you download it through a browser, macOS quarantines it and Gatekeeper refuses to open it. To clear the quarantine:
+>
+> ```bash
+> xattr -dr com.apple.quarantine GoClean.app
+> ```
+>
+> Alternatively, try to open it once, then click **Open Anyway** under *System Settings → Privacy & Security*.
+
 ### Granting Full Disk Access (Optional, Recommended)
 Because locally built macOS apps aren't pre-listed in Privacy settings:
 1. Click **Reveal App** on GoClean's Overview banner (or **Enable Full Disk Access…** in the sidebar footer).
@@ -116,6 +167,8 @@ Because locally built macOS apps aren't pre-listed in Privacy settings:
 ```text
 goclean/
 ├── Package.swift
+├── .github/workflows/
+│   └── build.yml              # CI: swift test + universal ad-hoc signed GoClean.app artifact
 ├── scripts/
 │   └── bundle_app.sh          # Release build + CoreGraphics Retina .icns + ad-hoc codesign
 ├── Sources/
