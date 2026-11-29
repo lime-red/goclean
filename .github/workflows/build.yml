@@ -17,11 +17,11 @@ jobs:
     name: Test & package GoClean.app
     # GitHub's macOS runners ship with full Xcode, which this project needs
     # (XCTest for the tests, SwiftUI macro plugins for the app).
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Show toolchain
         run: |
