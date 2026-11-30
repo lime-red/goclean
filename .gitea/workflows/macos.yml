@@ -1,0 +1,34 @@
+# macOS build for this Gitea copy: each run is a throwaway macOS 26 + Xcode 26.5 Tart VM
+# on the build Mac (runner label macos-tart). The VM work is .gitea/macos/ci.sh.
+#
+# This lives on ci/gitea only, so main and the fix branches stay identical to upstream.
+# Run it by hand: Actions -> macOS build -> Run workflow, with the branch as `ref` (push
+# it first). The scripts come from ci/gitea, the source from `ref`; the result is also
+# posted on that commit as the status `macos / build+test`. When the build Mac is away,
+# the job waits in the queue (Gitea gives up after 24 h).
+name: macOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to build (e.g. main or fix/...)'
+        required: true
+        default: 'main'
+
+concurrency:
+  group: macos-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: macos-tart
+    timeout-minutes: 60
+    steps:
+      - name: swift test, universal bundle and GoClean.zip in a Tart VM
+        env:
+          GITEA_TOKEN: ${{ gitea.token }}
+          REF: ${{ inputs.ref }}
+          VM_CPUS: '4'
+          VM_MEMORY: '4096'
+        run: bash ~/macos-ci/bin/tart-ci

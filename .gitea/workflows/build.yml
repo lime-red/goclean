@@ -1,0 +1,12 @@
+# Placeholder. Upstream's .github/workflows/build.yml (runs-on: macos-26) must not run on
+# this Gitea copy: no runner here has that label, so its runs would queue forever.
+# Gitea disables a workflow by filename and only knows names that exist on the default
+# branch, so this file gives the name something to match. Disable it in the repo's
+# Actions settings; it never runs.
+name: upstream build (disabled)
+on: workflow_dispatch
+jobs:
+  none:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
