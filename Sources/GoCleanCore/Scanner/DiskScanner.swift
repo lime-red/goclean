@@ -391,7 +391,8 @@ public final class ConcurrentScanEngine: Sendable {
                     isComplete: true,
                     rootNode: rootNode,
                     elapsedSeconds: Date().timeIntervalSince(startTime),
-                    skippedMounts: state.skippedMounts()
+                    skippedMounts: state.skippedMounts(),
+                    completedTopLevelIDs: state.completedTopLevelIDs()
                 ))
                 continuation.finish()
             }
