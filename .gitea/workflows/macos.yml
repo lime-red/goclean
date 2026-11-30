@@ -4,7 +4,9 @@
 # This lives on ci/gitea only, so main and the fix branches stay identical to upstream.
 # Run it by hand: Actions -> macOS build -> Run workflow, with the branch as `ref` (push
 # it first). The scripts come from ci/gitea, the source from `ref`; the result is also
-# posted on that commit as the status `macos / build+test`. When the build Mac is away,
+# posted on that commit as the status `macos / build+test`. A passing build's GoClean.zip
+# is published as the generic package `goclean`, version = the short commit SHA (Packages
+# tab of the repo owner). When the build Mac is away,
 # the job waits in the queue (Gitea gives up after 24 h).
 name: macOS build
 
@@ -31,4 +33,5 @@ jobs:
           REF: ${{ inputs.ref }}
           VM_CPUS: '4'
           VM_MEMORY: '4096'
+          UPLOAD_PACKAGE: goclean
         run: bash ~/macos-ci/bin/tart-ci
