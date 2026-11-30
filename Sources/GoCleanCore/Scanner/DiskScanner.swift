@@ -232,7 +232,8 @@ public final class ConcurrentScanEngine: Sendable {
                 }
 
                 var directChildNodes: [FileNode] = []
-                var subdirsToScan: [(path: String, node: FileNode, device: dev_t)] = []
+                var initialWork: [DirectoryWorkQueue.Item] = []
+                var topLevelIndexByID: [UUID: Int] = [:]
 
                 for entry in topEntries {
                     if Task.isCancelled {
@@ -259,7 +260,13 @@ public final class ConcurrentScanEngine: Sendable {
                             parent: rootNode
                         )
                         directChildNodes.append(dirNode)
-                        subdirsToScan.append((entry.fullPath, dirNode, entry.stat.st_dev))
+                        topLevelIndexByID[dirNode.id] = initialWork.count
+                        initialWork.append(DirectoryWorkQueue.Item(
+                            path: entry.fullPath,
+                            node: dirNode,
+                            device: entry.stat.st_dev,
+                            topLevelIndex: initialWork.count
+                        ))
                     } else if entry.isRegularFile {
                         let isDataless = (entry.stat.st_flags & Self.sfDatalessFlag) != 0
                         var phys: UInt64 = isDataless ? 0 : UInt64(max(0, entry.stat.st_blocks)) * 512
@@ -286,6 +293,8 @@ public final class ConcurrentScanEngine: Sendable {
                 }
 
                 rootNode.children = directChildNodes
+                state.configureTopLevel(ids: initialWork.map { $0.node.id })
+                let topLevelIndexes = topLevelIndexByID
 
                 // Periodic progress emitter while workers run
                 let progressTask = Task.detached(priority: .utility) {
@@ -293,7 +302,9 @@ public final class ConcurrentScanEngine: Sendable {
                         try? await Task.sleep(for: .milliseconds(90))
                         if Task.isCancelled { break }
                         let snap = state.snapshot()
-                        // Build lightweight top-level snapshot for live Orbital Map rendering
+                        let topLevel = state.topLevelTotals()
+                        // Lightweight top-level snapshot for the live map. Workers never write these
+                        // copies; live folder sizes come from the locked per-folder totals.
                         let liveRoot = FileNode(
                             name: rootNode.name,
                             isDirectory: true,
@@ -304,13 +315,14 @@ public final class ConcurrentScanEngine: Sendable {
                         )
                         liveRoot.children = directChildNodes
                             .map { child in
-                                FileNode(
+                                let totals = topLevelIndexes[child.id].map { topLevel[$0] }
+                                return FileNode(
                                     id: child.id,
                                     name: child.name,
                                     isDirectory: child.isDirectory,
-                                    physicalSize: child.physicalSize,
-                                    logicalSize: child.logicalSize,
-                                    fileCount: child.fileCount,
+                                    physicalSize: totals?.bytes ?? child.physicalSize,
+                                    logicalSize: totals?.bytes ?? child.logicalSize,
+                                    fileCount: totals?.files ?? child.fileCount,
                                     modificationDate: child.modificationDate,
                                     category: child.category,
                                     isCloudPlaceholder: child.isCloudPlaceholder,
@@ -334,51 +346,36 @@ public final class ConcurrentScanEngine: Sendable {
                     }
                 }
 
-                do {
-                    try await withThrowingTaskGroup(of: UUID.self) { group in
-                        var index = 0
-                        // Zero when the root has no subfolders (only files): nothing to fan out.
-                        let limit = min(max(1, maxConcurrency), subdirsToScan.count)
-
-                        for _ in 0..<limit {
-                            let item = subdirsToScan[index]
-                            index += 1
-                            group.addTask {
-                                try Self.scanSubtree(
-                                    path: item.path,
-                                    node: item.node,
-                                    device: item.device,
-                                    isSystemRoot: isSystemRoot,
-                                    boundary: boundary,
-                                    state: state
-                                )
-                                return item.node.id
+                // Every worker pulls directories from one shared queue, so a single huge folder
+                // (such as /Users) is spread across all of them. Workers are plain threads: they
+                // block in readdir/fstatat, which must not tie up Swift's cooperative thread pool.
+                let queue = DirectoryWorkQueue()
+                queue.push(initialWork)
+                let workerCount = max(1, maxConcurrency)
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                        let group = DispatchGroup()
+                        for _ in 0..<workerCount {
+                            group.enter()
+                            let worker = Thread {
+                                Self.runWorker(queue: queue, isSystemRoot: isSystemRoot, boundary: boundary, state: state)
+                                group.leave()
                             }
+                            worker.name = "GoClean scan worker"
+                            worker.qualityOfService = .userInitiated
+                            worker.start()
                         }
-
-                        while let finishedID = try await group.next() {
-                            state.markTopLevelCompleted(finishedID)
-                            try Task.checkCancellation()
-                            if index < subdirsToScan.count {
-                                let item = subdirsToScan[index]
-                                index += 1
-                                group.addTask {
-                                    try Self.scanSubtree(
-                                        path: item.path,
-                                        node: item.node,
-                                        device: item.device,
-                                        isSystemRoot: isSystemRoot,
-                                        boundary: boundary,
-                                        state: state
-                                    )
-                                    return item.node.id
-                                }
-                            }
+                        group.notify(queue: .global(qos: .userInitiated)) {
+                            done.resume()
                         }
                     }
-                } catch {
+                } onCancel: {
+                    queue.cancel()
+                }
+
+                if queue.isCancelled || Task.isCancelled {
                     progressTask.cancel()
-                    continuation.finish(throwing: error)
+                    continuation.finish(throwing: CancellationError())
                     return
                 }
 
@@ -450,14 +447,37 @@ public final class ConcurrentScanEngine: Sendable {
             mountLock.withLock { $0 }.sorted { $0.path < $1.path }
         }
 
-        private let completedLock = OSAllocatedUnfairLock(initialState: Set<UUID>())
+        struct TopLevelTotals {
+            let id: UUID
+            var bytes: UInt64 = 0
+            var files = 0
+            /// Directories of this folder queued or being read; zero means the folder is done.
+            var pendingDirectories = 1
+        }
 
-        func markTopLevelCompleted(_ id: UUID) {
-            completedLock.withLock { _ = $0.insert(id) }
+        private let topLevelLock = OSAllocatedUnfairLock(initialState: [TopLevelTotals]())
+
+        func configureTopLevel(ids: [UUID]) {
+            topLevelLock.withLock { $0 = ids.map { TopLevelTotals(id: $0) } }
+        }
+
+        /// Records one directory read: its direct file sizes, and the subfolders it queued.
+        func finishDirectory(topLevelIndex: Int, bytes: UInt64, files: Int, newSubdirectories: Int) {
+            topLevelLock.withLock { totals in
+                totals[topLevelIndex].bytes &+= bytes
+                totals[topLevelIndex].files += files
+                totals[topLevelIndex].pendingDirectories += newSubdirectories - 1
+            }
+        }
+
+        func topLevelTotals() -> [TopLevelTotals] {
+            topLevelLock.withLock { $0 }
         }
 
         func completedTopLevelIDs() -> Set<UUID> {
-            completedLock.withLock { $0 }
+            topLevelLock.withLock { totals in
+                Set(totals.lazy.filter { $0.pendingDirectories == 0 }.map(\.id))
+            }
         }
 
         func markInodeSeen(_ key: InodeKey) -> Bool {
@@ -584,121 +604,38 @@ public final class ConcurrentScanEngine: Sendable {
         return entries
     }
 
-    private static func scanSubtree(
-        path: String,
-        node: FileNode,
-        device: dev_t,
+    /// One scan worker: takes directories off the shared queue until the walk is finished or cancelled.
+    private static func runWorker(
+        queue: DirectoryWorkQueue,
         isSystemRoot: Bool,
         boundary: MountBoundary,
         state: ScanSharedState
-    ) throws {
-        try Task.checkCancellation()
-
-        // Explicit stack for deep directories to avoid stack overflow on deeply nested node_modules
-        var stack: [(path: String, node: FileNode, device: dev_t)] = [(path, node, device)]
-        var visitedNodes: [FileNode] = []
-
+    ) {
         var batchFiles = 0
         var batchDirs = 0
         var batchBytes: UInt64 = 0
+        var lastPath = ""
 
-        while let current = stack.popLast() {
-            if batchDirs % 64 == 0 {
-                try Task.checkCancellation()
-            }
+        while let item = queue.pop() {
+            let result = readDirectory(item, isSystemRoot: isSystemRoot, boundary: boundary, state: state)
+            item.node.children = result.children
+            // Queue the subfolders before marking this one finished, so the queue never looks empty
+            // while work remains.
+            queue.push(result.subdirectories)
+            state.finishDirectory(
+                topLevelIndex: item.topLevelIndex,
+                bytes: result.bytes,
+                files: result.files,
+                newSubdirectories: result.subdirectories.count
+            )
+            queue.finishedOne()
 
-            guard let dir = opendir(current.path) else { continue }
-            let fd = dirfd(dir)
-            var children: [FileNode] = []
-            var localBytes: UInt64 = 0
-            var localFiles = 0
-
-            while let entryPtr = readdir(dir) {
-                let name = entryName(entryPtr)
-                if name == "." || name == ".." { continue }
-
-                let childPath = current.path == "/" ? "/\(name)" : "\(current.path)/\(name)"
-                switch inspectEntry(
-                    dirFD: fd,
-                    name: name,
-                    fullPath: childPath,
-                    parentDevice: current.device,
-                    isSystemRoot: isSystemRoot,
-                    boundary: boundary
-                ) {
-                case .ignore:
-                    continue
-
-                case let .unscannedMount(mount, st):
-                    let modDate = st.map { Date(timeIntervalSince1970: TimeInterval($0.st_mtimespec.tv_sec)) }
-                    children.append(FileNode(
-                        name: name,
-                        isDirectory: true,
-                        modificationDate: modDate,
-                        unscannedMount: mount.kind,
-                        parent: current.node
-                    ))
-                    state.recordSkippedMount(mount)
-
-                case let .directory(st):
-                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-                    let childDir = FileNode(
-                        name: name,
-                        isDirectory: true,
-                        modificationDate: modDate,
-                        parent: current.node
-                    )
-                    children.append(childDir)
-                    stack.append((childPath, childDir, st.st_dev))
-
-                case let .regularFile(st):
-                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-                    let isDataless = (st.st_flags & sfDatalessFlag) != 0
-                    var phys: UInt64 = isDataless ? 0 : UInt64(max(0, st.st_blocks)) * 512
-                    let log: UInt64 = UInt64(max(0, st.st_size))
-
-                    if st.st_nlink > 1 {
-                        let key = InodeKey(dev: st.st_dev, ino: st.st_ino)
-                        if !state.markInodeSeen(key) {
-                            phys = 0
-                        }
-                    }
-
-                    let fileNode = FileNode(
-                        name: name,
-                        isDirectory: false,
-                        physicalSize: phys,
-                        logicalSize: log,
-                        fileCount: 1,
-                        modificationDate: modDate,
-                        isCloudPlaceholder: isDataless,
-                        parent: current.node
-                    )
-                    children.append(fileNode)
-                    localBytes &+= phys
-                    localFiles += 1
-                }
-            }
-
-            closedir(dir)
-            current.node.children = children
-            visitedNodes.append(current.node)
-
-            // Propagate live approximate size to top-level subtree node for smooth live Orbital Map growth
-            if current.node !== node {
-                node.physicalSize &+= localBytes
-                node.fileCount += localFiles
-            } else {
-                node.physicalSize &+= localBytes
-                node.fileCount += localFiles
-            }
-
-            batchFiles += localFiles
+            batchFiles += result.files
             batchDirs += 1
-            batchBytes &+= localBytes
-
+            batchBytes &+= result.bytes
+            lastPath = item.path
             if batchDirs >= 32 || batchFiles >= 500 {
-                state.addBatchStats(files: batchFiles, dirs: batchDirs, bytes: batchBytes, path: current.path)
+                state.addBatchStats(files: batchFiles, dirs: batchDirs, bytes: batchBytes, path: lastPath)
                 batchFiles = 0
                 batchDirs = 0
                 batchBytes = 0
@@ -706,28 +643,166 @@ public final class ConcurrentScanEngine: Sendable {
         }
 
         if batchFiles > 0 || batchDirs > 0 {
-            state.addBatchStats(files: batchFiles, dirs: batchDirs, bytes: batchBytes, path: path)
-        }
-
-        // Bottom-up size aggregation & sorting
-        for dirNode in visitedNodes.reversed() {
-            var phys: UInt64 = 0
-            var log: UInt64 = 0
-            var count = 0
-            for child in dirNode.children {
-                phys &+= child.physicalSize
-                log &+= child.logicalSize
-                count += child.isDirectory ? child.fileCount : 1
-            }
-            dirNode.children.sort { lhs, rhs in
-                if lhs.physicalSize != rhs.physicalSize {
-                    return lhs.physicalSize > rhs.physicalSize
-                }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            }
-            dirNode.physicalSize = phys
-            dirNode.logicalSize = log
-            dirNode.fileCount = count
+            state.addBatchStats(files: batchFiles, dirs: batchDirs, bytes: batchBytes, path: lastPath)
         }
     }
+
+    private struct DirectoryReadResult {
+        var children: [FileNode] = []
+        var subdirectories: [DirectoryWorkQueue.Item] = []
+        var bytes: UInt64 = 0
+        var files = 0
+    }
+
+    /// Reads one directory: child nodes for its files, folders and unscanned mounts, plus work items
+    /// for the folders to descend into. Sizes are aggregated later by `finalizeTree()`.
+    private static func readDirectory(
+        _ item: DirectoryWorkQueue.Item,
+        isSystemRoot: Bool,
+        boundary: MountBoundary,
+        state: ScanSharedState
+    ) -> DirectoryReadResult {
+        var result = DirectoryReadResult()
+        guard let dir = opendir(item.path) else { return result }
+        defer { closedir(dir) }
+        let fd = dirfd(dir)
+
+        while let entryPtr = readdir(dir) {
+            let name = entryName(entryPtr)
+            if name == "." || name == ".." { continue }
+
+            let childPath = item.path == "/" ? "/\(name)" : "\(item.path)/\(name)"
+            switch inspectEntry(
+                dirFD: fd,
+                name: name,
+                fullPath: childPath,
+                parentDevice: item.device,
+                isSystemRoot: isSystemRoot,
+                boundary: boundary
+            ) {
+            case .ignore:
+                continue
+
+            case let .unscannedMount(mount, st):
+                let modDate = st.map { Date(timeIntervalSince1970: TimeInterval($0.st_mtimespec.tv_sec)) }
+                result.children.append(FileNode(
+                    name: name,
+                    isDirectory: true,
+                    modificationDate: modDate,
+                    unscannedMount: mount.kind,
+                    parent: item.node
+                ))
+                state.recordSkippedMount(mount)
+
+            case let .directory(st):
+                let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                let childDir = FileNode(
+                    name: name,
+                    isDirectory: true,
+                    modificationDate: modDate,
+                    parent: item.node
+                )
+                result.children.append(childDir)
+                result.subdirectories.append(DirectoryWorkQueue.Item(
+                    path: childPath,
+                    node: childDir,
+                    device: st.st_dev,
+                    topLevelIndex: item.topLevelIndex
+                ))
+
+            case let .regularFile(st):
+                let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                let isDataless = (st.st_flags & sfDatalessFlag) != 0
+                var phys: UInt64 = isDataless ? 0 : UInt64(max(0, st.st_blocks)) * 512
+                let log: UInt64 = UInt64(max(0, st.st_size))
+
+                if st.st_nlink > 1 {
+                    let key = InodeKey(dev: st.st_dev, ino: st.st_ino)
+                    if !state.markInodeSeen(key) {
+                        phys = 0
+                    }
+                }
+
+                result.children.append(FileNode(
+                    name: name,
+                    isDirectory: false,
+                    physicalSize: phys,
+                    logicalSize: log,
+                    fileCount: 1,
+                    modificationDate: modDate,
+                    isCloudPlaceholder: isDataless,
+                    parent: item.node
+                ))
+                result.bytes &+= phys
+                result.files += 1
+            }
+        }
+        return result
+    }
 }
+
+/// LIFO queue of directories still to read, shared by the scan's worker threads.
+///
+/// `outstanding` counts directories queued or being read; the walk is over when it reaches zero.
+private final class DirectoryWorkQueue: @unchecked Sendable {
+    struct Item {
+        let path: String
+        let node: FileNode
+        let device: dev_t
+        /// Index of the top-level folder this directory belongs to, for per-folder progress.
+        let topLevelIndex: Int
+    }
+
+    private let condition = NSCondition()
+    private var stack: [Item] = []
+    private var outstanding = 0
+    private var waiting = 0
+    private var cancelled = false
+
+    func push(_ items: [Item]) {
+        guard !items.isEmpty else { return }
+        condition.lock()
+        stack.append(contentsOf: items)
+        outstanding += items.count
+        for _ in 0..<min(items.count, waiting) {
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    /// The next directory to read, or nil once everything is read or the scan was cancelled.
+    func pop() -> Item? {
+        condition.lock()
+        defer { condition.unlock() }
+        while stack.isEmpty && outstanding > 0 && !cancelled {
+            waiting += 1
+            condition.wait()
+            waiting -= 1
+        }
+        guard !cancelled, let item = stack.popLast() else { return nil }
+        return item
+    }
+
+    func finishedOne() {
+        condition.lock()
+        outstanding -= 1
+        if outstanding == 0 {
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    func cancel() {
+        condition.lock()
+        cancelled = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    var isCancelled: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return cancelled
+    }
+}
+
