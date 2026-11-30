@@ -56,11 +56,6 @@ struct GoCleanApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
-                Toggle("Include Network & Cloud Mounts (Slow)", isOn: Binding(
-                    get: { viewModel.includeNetworkMounts },
-                    set: { viewModel.includeNetworkMounts = $0 }
-                ))
-
                 Divider()
 
                 Button("Run All Smart Cleanup Scans") {
@@ -75,6 +70,10 @@ struct GoCleanApp: App {
                     .keyboardShortcut(".", modifiers: .command)
                 }
             }
+        }
+
+        Settings {
+            SettingsView(viewModel: viewModel)
         }
     }
 }

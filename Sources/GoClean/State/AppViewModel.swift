@@ -100,6 +100,10 @@ public final class AppViewModel {
         }
     }
 
+    /// Briefly true after a folder click was held back because a scan is running.
+    public var showScanClickHint: Bool = false
+    @ObservationIgnored private var scanClickHintGeneration = 0
+
     private var diskScanTask: Task<Void, Never>?
 
     // MARK: - Smart Cleanup Buckets State
@@ -212,6 +216,7 @@ public final class AppViewModel {
                     }
                     if progress.isComplete {
                         self.isScanningDisk = false
+                        self.showScanClickHint = false
                     }
                 }
                 self.isScanningDisk = false
@@ -263,11 +268,24 @@ public final class AppViewModel {
         // the zoom anyway. Folders open once the scan has finished.
         guard !isScanningDisk else {
             selectedNodeID = node.id
+            flashScanClickHint()
             return
         }
         currentZoomNode = node
         hoveredNodeID = nil
         selectedNodeID = nil
+    }
+
+    private func flashScanClickHint() {
+        showScanClickHint = true
+        scanClickHintGeneration += 1
+        let generation = scanClickHintGeneration
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if self.scanClickHintGeneration == generation {
+                self.showScanClickHint = false
+            }
+        }
     }
 
     public func zoomOut() {

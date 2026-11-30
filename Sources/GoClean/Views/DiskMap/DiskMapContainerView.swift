@@ -12,8 +12,13 @@ public struct DiskMapContainerView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            topControlBar
+            DiskMapTopBar(viewModel: viewModel)
             Divider()
+
+            if viewModel.isScanningDisk {
+                ScanStatusStrip(viewModel: viewModel)
+                Divider()
+            }
 
             if !viewModel.isScanningDisk, !viewModel.skippedMounts.isEmpty, viewModel.rootNode != nil {
                 skippedMountsBanner
@@ -22,6 +27,20 @@ public struct DiskMapContainerView: View {
 
             if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
                 mainWorkspace(zoomNode: zoomNode)
+                    .overlay(alignment: .top) {
+                        if viewModel.showScanClickHint {
+                            Label("Folders open when the scan finishes", systemImage: "hourglass")
+                                .font(.callout.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.regularMaterial, in: Capsule())
+                                .shadow(radius: 6, y: 2)
+                                .padding(.top, 14)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.2), value: viewModel.showScanClickHint)
             } else {
                 EmptyBucketStateView(
                     systemImage: "circle.hexagongrid.circle.fill",
@@ -35,73 +54,6 @@ public struct DiskMapContainerView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Top Control Bar & Breadcrumbs
-
-    private var topControlBar: some View {
-        HStack(spacing: 12) {
-            if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        let chain = zoomNode.breadcrumbChain
-                        ForEach(Array(chain.enumerated()), id: \.element.id) { idx, node in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            Button {
-                                viewModel.zoomTo(node: node)
-                            } label: {
-                                Text(node.name)
-                                    .font(.caption.weight(idx == chain.count - 1 ? .bold : .medium))
-                                    .foregroundStyle(idx == chain.count - 1 ? .primary : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        idx == chain.count - 1 ? Color.primary.opacity(0.08) : Color.clear,
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else {
-                Text("Disk Map")
-                    .font(.headline)
-            }
-
-            Spacer()
-
-            if viewModel.isScanningDisk, let progress = viewModel.scanProgress {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("\(progress.scannedFiles.formatted()) files • \(ByteFormatting.string(from: progress.scannedBytes))")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(GoCleanTheme.accentTeal.opacity(0.12), in: Capsule())
-                .help("Folders open when the scan finishes")
-            }
-
-            Picker("View Mode", selection: $viewModel.diskMapMode) {
-                ForEach(DiskMapViewMode.allCases) { mode in
-                    Label(mode.rawValue, systemImage: mode.systemImage)
-                        .tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     // MARK: - Skipped Mounts
@@ -222,6 +174,10 @@ public struct DiskMapContainerView: View {
                             parentTotal: max(1, zoomNode.physicalSize),
                             accentColor: GoCleanTheme.orbitalColor(for: child, ringDepth: 0, siblingIndex: idx),
                             isHovered: viewModel.hoveredNodeID == child.id,
+                            isStillScanning: viewModel.isScanningDisk
+                                && child.isDirectory
+                                && child.unscannedMount == nil
+                                && !(viewModel.scanProgress?.completedTopLevelIDs.contains(child.id) ?? false),
                             isStaged: viewModel.isStaged(url: child.url),
                             onSelect: {
                                 if child.isDirectory {
@@ -258,6 +214,7 @@ private struct FileInspectorRow: View {
     let parentTotal: UInt64
     let accentColor: Color
     let isHovered: Bool
+    let isStillScanning: Bool
     let isStaged: Bool
     let onSelect: () -> Void
     let onToggleStage: () -> Void
@@ -285,6 +242,12 @@ private struct FileInspectorRow: View {
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
+
+                    if isStillScanning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .help("Still scanning this folder")
+                    }
 
                     if node.isCloudPlaceholder {
                         Text("iCloud")

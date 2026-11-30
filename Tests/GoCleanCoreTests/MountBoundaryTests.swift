@@ -103,5 +103,20 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertEqual(result.skippedMounts, [])
         XCTAssertEqual(result.rootNode?.fileCount, 1)
         XCTAssertNil(result.rootNode?.children.first?.unscannedMount)
+        XCTAssertEqual(result.completedTopLevelIDs.count, 1)
+    }
+
+    func testScanOfFolderWithOnlyFilesCompletes() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GoCleanFlatTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: dir.appendingPathComponent("only-file.bin"))
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var final: ScanProgress?
+        for try await progress in ConcurrentScanEngine().scan(url: dir) where progress.isComplete {
+            final = progress
+        }
+        XCTAssertEqual(try XCTUnwrap(final).rootNode?.fileCount, 1)
     }
 }

@@ -13,6 +13,9 @@ public struct ScanProgress: Sendable {
     public let elapsedSeconds: TimeInterval
     /// Mount points met during the scan that were not descended into (see `ScanOptions`).
     public let skippedMounts: [SkippedMount]
+    /// IDs of top-level folders whose subtree has been fully scanned. While a scan runs, the live
+    /// root's children keep the IDs of the real nodes, so views can tell finished folders apart.
+    public let completedTopLevelIDs: Set<UUID>
 
     public init(
         scannedFiles: Int,
@@ -22,7 +25,8 @@ public struct ScanProgress: Sendable {
         isComplete: Bool,
         rootNode: FileNode?,
         elapsedSeconds: TimeInterval,
-        skippedMounts: [SkippedMount] = []
+        skippedMounts: [SkippedMount] = [],
+        completedTopLevelIDs: Set<UUID> = []
     ) {
         self.scannedFiles = scannedFiles
         self.scannedDirectories = scannedDirectories
@@ -32,6 +36,7 @@ public struct ScanProgress: Sendable {
         self.rootNode = rootNode
         self.elapsedSeconds = elapsedSeconds
         self.skippedMounts = skippedMounts
+        self.completedTopLevelIDs = completedTopLevelIDs
     }
 }
 
@@ -323,15 +328,17 @@ public final class ConcurrentScanEngine: Sendable {
                             isComplete: false,
                             rootNode: liveRoot,
                             elapsedSeconds: Date().timeIntervalSince(startTime),
-                            skippedMounts: state.skippedMounts()
+                            skippedMounts: state.skippedMounts(),
+                            completedTopLevelIDs: state.completedTopLevelIDs()
                         ))
                     }
                 }
 
                 do {
-                    try await withThrowingTaskGroup(of: Void.self) { group in
+                    try await withThrowingTaskGroup(of: UUID.self) { group in
                         var index = 0
-                        let limit = max(1, min(maxConcurrency, subdirsToScan.count))
+                        // Zero when the root has no subfolders (only files): nothing to fan out.
+                        let limit = min(max(1, maxConcurrency), subdirsToScan.count)
 
                         for _ in 0..<limit {
                             let item = subdirsToScan[index]
@@ -345,10 +352,12 @@ public final class ConcurrentScanEngine: Sendable {
                                     boundary: boundary,
                                     state: state
                                 )
+                                return item.node.id
                             }
                         }
 
-                        while try await group.next() != nil {
+                        while let finishedID = try await group.next() {
+                            state.markTopLevelCompleted(finishedID)
                             try Task.checkCancellation()
                             if index < subdirsToScan.count {
                                 let item = subdirsToScan[index]
@@ -362,6 +371,7 @@ public final class ConcurrentScanEngine: Sendable {
                                         boundary: boundary,
                                         state: state
                                     )
+                                    return item.node.id
                                 }
                             }
                         }
@@ -438,6 +448,16 @@ public final class ConcurrentScanEngine: Sendable {
 
         func skippedMounts() -> [SkippedMount] {
             mountLock.withLock { $0 }.sorted { $0.path < $1.path }
+        }
+
+        private let completedLock = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+        func markTopLevelCompleted(_ id: UUID) {
+            completedLock.withLock { _ = $0.insert(id) }
+        }
+
+        func completedTopLevelIDs() -> Set<UUID> {
+            completedLock.withLock { $0 }
         }
 
         func markInodeSeen(_ key: InodeKey) -> Bool {
