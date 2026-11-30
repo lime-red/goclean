@@ -11,6 +11,8 @@ public struct ScanProgress: Sendable {
     public let isComplete: Bool
     public let rootNode: FileNode?
     public let elapsedSeconds: TimeInterval
+    /// Mount points met during the scan that were not descended into (see `ScanOptions`).
+    public let skippedMounts: [SkippedMount]
 
     public init(
         scannedFiles: Int,
@@ -19,7 +21,8 @@ public struct ScanProgress: Sendable {
         currentPath: String,
         isComplete: Bool,
         rootNode: FileNode?,
-        elapsedSeconds: TimeInterval
+        elapsedSeconds: TimeInterval,
+        skippedMounts: [SkippedMount] = []
     ) {
         self.scannedFiles = scannedFiles
         self.scannedDirectories = scannedDirectories
@@ -28,6 +31,7 @@ public struct ScanProgress: Sendable {
         self.isComplete = isComplete
         self.rootNode = rootNode
         self.elapsedSeconds = elapsedSeconds
+        self.skippedMounts = skippedMounts
     }
 }
 
@@ -38,6 +42,8 @@ public struct ScanProgress: Sendable {
 /// - Detects macOS `SF_DATALESS` cloud-only placeholders (iCloud Drive, OneDrive, Dropbox) and counts them as 0 local bytes.
 /// - Deduplicates hard links via `(st_dev, st_ino)` for files with `st_nlink > 1`.
 /// - Avoids macOS APFS firmlink double-counting (`/System/Volumes`, `/Volumes`, `/dev`, `/net`).
+/// - Stays on the scanned filesystem by default: network, FUSE and other-volume mount points
+///   become unscanned placeholders unless `ScanOptions` allows crossing into them.
 public final class ConcurrentScanEngine: Sendable {
     /// Darwin `SF_DATALESS` flag (`0x40000000`) indicating a cloud placeholder with no local blocks.
     private static let sfDatalessFlag: UInt32 = 0x4000_0000
@@ -174,6 +180,7 @@ public final class ConcurrentScanEngine: Sendable {
     /// Streams live scan progress and finishes with a finalized `FileNode` tree rooted at `targetURL`.
     public func scan(
         url targetURL: URL,
+        options: ScanOptions = .default,
         maxConcurrency: Int = max(4, ProcessInfo.processInfo.activeProcessorCount)
     ) -> AsyncThrowingStream<ScanProgress, Error> {
         let standardized = targetURL.standardizedFileURL
@@ -182,6 +189,15 @@ public final class ConcurrentScanEngine: Sendable {
                 let startTime = Date()
                 let state = ScanSharedState()
                 let isSystemRoot = standardized.path == "/"
+                let boundary = MountBoundary.forScan(
+                    rootPath: standardized.path,
+                    isSystemRoot: isSystemRoot,
+                    options: options
+                )
+                var rootStat = stat()
+                let rootDevice: dev_t = stat(standardized.path, &rootStat) == 0
+                    ? rootStat.st_dev
+                    : (boundary.rootDevices.first ?? 0)
 
                 let rootName = isSystemRoot ? "Macintosh HD" : standardized.lastPathComponent
                 let rootNode = FileNode(
@@ -193,7 +209,9 @@ public final class ConcurrentScanEngine: Sendable {
                 // Read immediate top-level entries to fan out across worker tasks
                 guard let topEntries = Self.readDirectoryEntries(
                     atPath: standardized.path,
-                    isSystemRoot: isSystemRoot
+                    device: rootDevice,
+                    isSystemRoot: isSystemRoot,
+                    boundary: boundary
                 ) else {
                     continuation.yield(ScanProgress(
                         scannedFiles: 0,
@@ -209,15 +227,26 @@ public final class ConcurrentScanEngine: Sendable {
                 }
 
                 var directChildNodes: [FileNode] = []
-                var subdirsToScan: [(path: String, node: FileNode)] = []
+                var subdirsToScan: [(path: String, node: FileNode, device: dev_t)] = []
 
                 for entry in topEntries {
                     if Task.isCancelled {
                         continuation.finish(throwing: CancellationError())
                         return
                     }
-                    let modDate = Date(timeIntervalSince1970: TimeInterval(entry.stat.st_mtimespec.tv_sec))
-                    if entry.isDirectory {
+                    let modDate = entry.hasStat
+                        ? Date(timeIntervalSince1970: TimeInterval(entry.stat.st_mtimespec.tv_sec))
+                        : nil
+                    if let mount = entry.unscannedMount {
+                        directChildNodes.append(FileNode(
+                            name: entry.name,
+                            isDirectory: true,
+                            modificationDate: modDate,
+                            unscannedMount: mount.kind,
+                            parent: rootNode
+                        ))
+                        state.recordSkippedMount(mount)
+                    } else if entry.isDirectory {
                         let dirNode = FileNode(
                             name: entry.name,
                             isDirectory: true,
@@ -225,7 +254,7 @@ public final class ConcurrentScanEngine: Sendable {
                             parent: rootNode
                         )
                         directChildNodes.append(dirNode)
-                        subdirsToScan.append((entry.fullPath, dirNode))
+                        subdirsToScan.append((entry.fullPath, dirNode, entry.stat.st_dev))
                     } else if entry.isRegularFile {
                         let isDataless = (entry.stat.st_flags & Self.sfDatalessFlag) != 0
                         var phys: UInt64 = isDataless ? 0 : UInt64(max(0, entry.stat.st_blocks)) * 512
@@ -280,6 +309,7 @@ public final class ConcurrentScanEngine: Sendable {
                                     modificationDate: child.modificationDate,
                                     category: child.category,
                                     isCloudPlaceholder: child.isCloudPlaceholder,
+                                    unscannedMount: child.unscannedMount,
                                     parent: liveRoot
                                 )
                             }
@@ -292,7 +322,8 @@ public final class ConcurrentScanEngine: Sendable {
                             currentPath: snap.currentPath,
                             isComplete: false,
                             rootNode: liveRoot,
-                            elapsedSeconds: Date().timeIntervalSince(startTime)
+                            elapsedSeconds: Date().timeIntervalSince(startTime),
+                            skippedMounts: state.skippedMounts()
                         ))
                     }
                 }
@@ -309,7 +340,9 @@ public final class ConcurrentScanEngine: Sendable {
                                 try Self.scanSubtree(
                                     path: item.path,
                                     node: item.node,
+                                    device: item.device,
                                     isSystemRoot: isSystemRoot,
+                                    boundary: boundary,
                                     state: state
                                 )
                             }
@@ -324,7 +357,9 @@ public final class ConcurrentScanEngine: Sendable {
                                     try Self.scanSubtree(
                                         path: item.path,
                                         node: item.node,
+                                        device: item.device,
                                         isSystemRoot: isSystemRoot,
+                                        boundary: boundary,
                                         state: state
                                     )
                                 }
@@ -348,7 +383,8 @@ public final class ConcurrentScanEngine: Sendable {
                     currentPath: standardized.path,
                     isComplete: true,
                     rootNode: rootNode,
-                    elapsedSeconds: Date().timeIntervalSince(startTime)
+                    elapsedSeconds: Date().timeIntervalSince(startTime),
+                    skippedMounts: state.skippedMounts()
                 ))
                 continuation.finish()
             }
@@ -367,6 +403,16 @@ public final class ConcurrentScanEngine: Sendable {
         let stat: stat
         let isDirectory: Bool
         let isRegularFile: Bool
+        /// False when the entry was skipped as a known mount point without being stat'ed.
+        let hasStat: Bool
+        let unscannedMount: SkippedMount?
+    }
+
+    private enum EntryInspection {
+        case ignore
+        case unscannedMount(SkippedMount, stat: stat?)
+        case directory(stat)
+        case regularFile(stat)
     }
 
     private struct InodeKey: Hashable, Sendable {
@@ -384,6 +430,15 @@ public final class ConcurrentScanEngine: Sendable {
 
         private let counterLock = OSAllocatedUnfairLock(initialState: Counters())
         private let inodeLock = OSAllocatedUnfairLock(initialState: Set<InodeKey>())
+        private let mountLock = OSAllocatedUnfairLock(initialState: [SkippedMount]())
+
+        func recordSkippedMount(_ mount: SkippedMount) {
+            mountLock.withLock { $0.append(mount) }
+        }
+
+        func skippedMounts() -> [SkippedMount] {
+            mountLock.withLock { $0 }.sorted { $0.path < $1.path }
+        }
 
         func markInodeSeen(_ key: InodeKey) -> Bool {
             inodeLock.withLock { set in
@@ -413,38 +468,98 @@ public final class ConcurrentScanEngine: Sendable {
         }
     }
 
-    private static func readDirectoryEntries(atPath path: String, isSystemRoot: Bool) -> [DirectoryEntry]? {
+    /// Classifies one directory entry: root exclusions, mount boundaries, then file type.
+    private static func inspectEntry(
+        dirFD: Int32,
+        name: String,
+        fullPath: String,
+        parentDevice: dev_t,
+        isSystemRoot: Bool,
+        boundary: MountBoundary
+    ) -> EntryInspection {
+        if isSystemRoot && rootExcludedPaths.contains(fullPath) {
+            return .ignore
+        }
+        // A known mount point that won't be crossed is never stat'ed: a hung network mount would block.
+        if case let .skip(kind, fsType) = boundary.decisionBeforeStat(path: fullPath) {
+            return .unscannedMount(SkippedMount(path: fullPath, kind: kind, fsType: fsType), stat: nil)
+        }
+
+        var st = stat()
+        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return .ignore }
+        switch st.st_mode & S_IFMT {
+        case S_IFDIR:
+            let decision = boundary.decisionAfterStat(
+                path: fullPath,
+                device: st.st_dev,
+                parentDevice: parentDevice,
+                mountInfo: { MountInfo.containing(path: fullPath) }
+            )
+            if case let .skip(kind, fsType) = decision {
+                return .unscannedMount(SkippedMount(path: fullPath, kind: kind, fsType: fsType), stat: st)
+            }
+            return .directory(st)
+        case S_IFREG:
+            return .regularFile(st)
+        default:
+            // Symbolic links (loops, double-counting), devices, sockets and FIFOs are skipped.
+            return .ignore
+        }
+    }
+
+    private static func entryName(_ entryPtr: UnsafeMutablePointer<dirent>) -> String {
+        withUnsafePointer(to: entryPtr.pointee.d_name) { ptr -> String in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                String(cString: $0)
+            }
+        }
+    }
+
+    private static func readDirectoryEntries(
+        atPath path: String,
+        device: dev_t,
+        isSystemRoot: Bool,
+        boundary: MountBoundary
+    ) -> [DirectoryEntry]? {
         guard let dir = opendir(path) else { return nil }
         defer { closedir(dir) }
         let fd = dirfd(dir)
 
         var entries: [DirectoryEntry] = []
         while let entryPtr = readdir(dir) {
-            let name = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                    String(cString: $0)
-                }
-            }
+            let name = entryName(entryPtr)
             if name == "." || name == ".." { continue }
 
             let fullPath = path == "/" ? "/\(name)" : "\(path)/\(name)"
-            if isSystemRoot && rootExcludedPaths.contains(fullPath) {
-                continue
-            }
-
-            var st = stat()
-            guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-            let mode = st.st_mode & S_IFMT
-            // Skip symbolic links to avoid loops and double-counting
-            if mode == S_IFLNK { continue }
-
-            entries.append(DirectoryEntry(
+            switch inspectEntry(
+                dirFD: fd,
                 name: name,
                 fullPath: fullPath,
-                stat: st,
-                isDirectory: mode == S_IFDIR,
-                isRegularFile: mode == S_IFREG
-            ))
+                parentDevice: device,
+                isSystemRoot: isSystemRoot,
+                boundary: boundary
+            ) {
+            case .ignore:
+                continue
+            case let .unscannedMount(mount, st):
+                entries.append(DirectoryEntry(
+                    name: name, fullPath: fullPath, stat: st ?? stat(),
+                    isDirectory: true, isRegularFile: false,
+                    hasStat: st != nil, unscannedMount: mount
+                ))
+            case let .directory(st):
+                entries.append(DirectoryEntry(
+                    name: name, fullPath: fullPath, stat: st,
+                    isDirectory: true, isRegularFile: false,
+                    hasStat: true, unscannedMount: nil
+                ))
+            case let .regularFile(st):
+                entries.append(DirectoryEntry(
+                    name: name, fullPath: fullPath, stat: st,
+                    isDirectory: false, isRegularFile: true,
+                    hasStat: true, unscannedMount: nil
+                ))
+            }
         }
         return entries
     }
@@ -452,13 +567,15 @@ public final class ConcurrentScanEngine: Sendable {
     private static func scanSubtree(
         path: String,
         node: FileNode,
+        device: dev_t,
         isSystemRoot: Bool,
+        boundary: MountBoundary,
         state: ScanSharedState
     ) throws {
         try Task.checkCancellation()
 
         // Explicit stack for deep directories to avoid stack overflow on deeply nested node_modules
-        var stack: [(path: String, node: FileNode)] = [(path, node)]
+        var stack: [(path: String, node: FileNode, device: dev_t)] = [(path, node, device)]
         var visitedNodes: [FileNode] = []
 
         var batchFiles = 0
@@ -477,26 +594,34 @@ public final class ConcurrentScanEngine: Sendable {
             var localFiles = 0
 
             while let entryPtr = readdir(dir) {
-                let name = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr -> String in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                        String(cString: $0)
-                    }
-                }
+                let name = entryName(entryPtr)
                 if name == "." || name == ".." { continue }
 
                 let childPath = current.path == "/" ? "/\(name)" : "\(current.path)/\(name)"
-                if isSystemRoot && rootExcludedPaths.contains(childPath) {
+                switch inspectEntry(
+                    dirFD: fd,
+                    name: name,
+                    fullPath: childPath,
+                    parentDevice: current.device,
+                    isSystemRoot: isSystemRoot,
+                    boundary: boundary
+                ) {
+                case .ignore:
                     continue
-                }
 
-                var st = stat()
-                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-                let mode = st.st_mode & S_IFMT
-                if mode == S_IFLNK { continue }
+                case let .unscannedMount(mount, st):
+                    let modDate = st.map { Date(timeIntervalSince1970: TimeInterval($0.st_mtimespec.tv_sec)) }
+                    children.append(FileNode(
+                        name: name,
+                        isDirectory: true,
+                        modificationDate: modDate,
+                        unscannedMount: mount.kind,
+                        parent: current.node
+                    ))
+                    state.recordSkippedMount(mount)
 
-                let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-
-                if mode == S_IFDIR {
+                case let .directory(st):
+                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                     let childDir = FileNode(
                         name: name,
                         isDirectory: true,
@@ -504,8 +629,10 @@ public final class ConcurrentScanEngine: Sendable {
                         parent: current.node
                     )
                     children.append(childDir)
-                    stack.append((childPath, childDir))
-                } else if mode == S_IFREG {
+                    stack.append((childPath, childDir, st.st_dev))
+
+                case let .regularFile(st):
+                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                     let isDataless = (st.st_flags & sfDatalessFlag) != 0
                     var phys: UInt64 = isDataless ? 0 : UInt64(max(0, st.st_blocks)) * 512
                     let log: UInt64 = UInt64(max(0, st.st_size))

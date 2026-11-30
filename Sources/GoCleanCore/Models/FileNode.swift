@@ -79,6 +79,8 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     public let modificationDate: Date?
     public let category: FileCategory
     public let isCloudPlaceholder: Bool
+    /// Set when this directory is a mount point the scan did not descend into.
+    public let unscannedMount: MountKind?
     public weak var parent: FileNode?
     public var children: [FileNode]
 
@@ -95,6 +97,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         modificationDate: Date? = nil,
         category: FileCategory? = nil,
         isCloudPlaceholder: Bool = false,
+        unscannedMount: MountKind? = nil,
         parent: FileNode? = nil,
         children: [FileNode] = [],
         rootBaseURL: URL? = nil
@@ -108,6 +111,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         self.modificationDate = modificationDate
         self.category = category ?? FileCategory.classify(name: name, isDirectory: isDirectory, parentName: parent?.name)
         self.isCloudPlaceholder = isCloudPlaceholder
+        self.unscannedMount = unscannedMount
         self.parent = parent
         self.children = children
         self.rootBaseURL = rootBaseURL

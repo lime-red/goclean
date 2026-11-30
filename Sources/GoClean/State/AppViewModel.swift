@@ -91,6 +91,14 @@ public final class AppViewModel {
     public var selectedNodeID: UUID?
     public var diskMapMode: DiskMapViewMode = .orbital
     public var scanErrorMessage: String?
+    /// Mount points the last disk scan met but did not walk into.
+    public var skippedMounts: [SkippedMount] = []
+    /// Lets disk scans walk into network shares and FUSE/cloud mounts, which can be huge and slow.
+    public var includeNetworkMounts: Bool = UserDefaults.standard.bool(forKey: "GoClean.includeNetworkMounts") {
+        didSet {
+            UserDefaults.standard.set(includeNetworkMounts, forKey: "GoClean.includeNetworkMounts")
+        }
+    }
 
     private var diskScanTask: Task<Void, Never>?
 
@@ -183,23 +191,24 @@ public final class AppViewModel {
         isScanningDisk = true
         hoveredNodeID = nil
         selectedNodeID = nil
+        skippedMounts = []
 
         if navigateToMap {
             selectedSection = .diskMap
         }
 
         let engine = scanEngine
+        let options = ScanOptions(includeNetworkAndFUSEMounts: includeNetworkMounts)
         diskScanTask = Task {
             do {
-                for try await progress in engine.scan(url: target) {
+                for try await progress in engine.scan(url: target, options: options) {
                     self.scanProgress = progress
+                    self.skippedMounts = progress.skippedMounts
                     if let node = progress.rootNode {
+                        // Each tick brings a fresh shallow snapshot of the top level, so the map stays on
+                        // the live root while scanning (zooming in is disabled until the scan finishes).
                         self.rootNode = node
-                        if progress.isComplete || self.currentZoomNode == nil {
-                            self.currentZoomNode = node
-                        } else if !progress.isComplete {
-                            self.currentZoomNode = node
-                        }
+                        self.currentZoomNode = node
                     }
                     if progress.isComplete {
                         self.isScanningDisk = false
@@ -234,8 +243,25 @@ public final class AppViewModel {
         }
     }
 
+    /// Re-runs the last disk scan with network and FUSE/cloud mounts included.
+    public func rescanIncludingNetworkMounts() {
+        includeNetworkMounts = true
+        startDiskScan(url: scanTargetURL, navigateToMap: false)
+    }
+
     public func zoomTo(node: FileNode) {
         guard node.isDirectory else {
+            selectedNodeID = node.id
+            return
+        }
+        // An unscanned mount point opens by scanning it as its own root.
+        if node.unscannedMount != nil, !isScanningDisk {
+            startDiskScan(url: node.url, navigateToMap: false)
+            return
+        }
+        // Mid-scan nodes are shallow snapshots without children; the next progress tick would undo
+        // the zoom anyway. Folders open once the scan has finished.
+        guard !isScanningDisk else {
             selectedNodeID = node.id
             return
         }
@@ -386,6 +412,11 @@ public final class AppViewModel {
     }
 
     public func stageNode(_ node: FileNode) {
+        // Its contents were never scanned, so its size is unknown: never stage a whole mount for deletion.
+        guard node.unscannedMount == nil else {
+            alertMessage = "\(node.name) is a mount point that wasn't scanned, so it can't be staged. Scan it on its own first."
+            return
+        }
         let classifier = FileSafetyClassifier()
         let evaluated = classifier.classify(
             url: node.url,

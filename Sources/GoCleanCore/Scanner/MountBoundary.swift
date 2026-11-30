@@ -1,0 +1,211 @@
+import Darwin
+import Foundation
+
+/// Options controlling how far a disk scan reaches beyond the filesystem it starts on.
+///
+/// By default a scan stays on the scanned filesystem, like `du -x`: mount points it meets
+/// (network shares, FUSE/cloud mounts, other volumes) are recorded as unscanned placeholders
+/// instead of being walked. Choosing a mount point itself as the scan root always scans it.
+public struct ScanOptions: Sendable, Equatable {
+    /// Walk into network (NFS, SMB, AFP, WebDAV…) and FUSE mounts. These can be huge and slow.
+    public var includeNetworkAndFUSEMounts: Bool
+    /// Walk into other local volumes mounted inside the scanned tree (disk images, external drives).
+    public var includeOtherLocalVolumes: Bool
+
+    public init(includeNetworkAndFUSEMounts: Bool = false, includeOtherLocalVolumes: Bool = false) {
+        self.includeNetworkAndFUSEMounts = includeNetworkAndFUSEMounts
+        self.includeOtherLocalVolumes = includeOtherLocalVolumes
+    }
+
+    public static let `default` = ScanOptions()
+}
+
+/// Kind of filesystem found at a mount point inside a scan.
+public enum MountKind: String, Sendable, Hashable, Codable {
+    case network
+    case fuse
+    case localVolume
+
+    public var displayName: String {
+        switch self {
+        case .network: return "Network mount"
+        case .fuse: return "FUSE / cloud mount"
+        case .localVolume: return "Other volume"
+        }
+    }
+}
+
+/// A mount point the scanner did not descend into.
+public struct SkippedMount: Sendable, Hashable, Identifiable {
+    public let path: String
+    public let kind: MountKind
+    public let fsType: String?
+
+    public var id: String { path }
+    public var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+
+    public init(path: String, kind: MountKind, fsType: String?) {
+        self.path = path
+        self.kind = kind
+        self.fsType = fsType
+    }
+}
+
+/// One entry of the system mount table.
+public struct MountInfo: Sendable, Equatable {
+    public let mountPath: String
+    public let fsType: String
+    public let isLocal: Bool
+
+    public init(mountPath: String, fsType: String, isLocal: Bool) {
+        self.mountPath = mountPath
+        self.fsType = fsType
+        self.isLocal = isLocal
+    }
+
+    init(statfs s: statfs) {
+        self.mountPath = Self.string(fromCTuple: s.f_mntonname)
+        self.fsType = Self.string(fromCTuple: s.f_fstypename)
+        self.isLocal = (s.f_flags & UInt32(MNT_LOCAL)) != 0
+    }
+
+    /// `statfs(2)` of an arbitrary path, describing the filesystem that contains it.
+    static func containing(path: String) -> MountInfo? {
+        var s = statfs()
+        guard statfs(path, &s) == 0 else { return nil }
+        return MountInfo(statfs: s)
+    }
+
+    private static func string<T>(fromCTuple tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+    }
+}
+
+/// Mount points indexed by path.
+public struct MountTable: Sendable {
+    /// APFS data-volume prefix. Mounts made under firmlinked paths such as `/Users` may be reported
+    /// with this prefix, while the scanner walks the firmlinked path.
+    private static let dataVolumePrefix = "/System/Volumes/Data"
+
+    private let byPath: [String: MountInfo]
+
+    public init(mounts: [MountInfo]) {
+        var index: [String: MountInfo] = [:]
+        for mount in mounts {
+            index[mount.mountPath] = mount
+            if mount.mountPath.hasPrefix(Self.dataVolumePrefix + "/") {
+                let alias = String(mount.mountPath.dropFirst(Self.dataVolumePrefix.count))
+                if index[alias] == nil {
+                    index[alias] = mount
+                }
+            }
+        }
+        self.byPath = index
+    }
+
+    /// Reads the current mount table without blocking on unresponsive network mounts (`MNT_NOWAIT`).
+    public static func current() -> MountTable {
+        var buffer: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&buffer, MNT_NOWAIT)
+        guard count > 0, let buffer else { return MountTable(mounts: []) }
+        defer { free(buffer) }
+        var mounts: [MountInfo] = []
+        mounts.reserveCapacity(Int(count))
+        for index in 0..<Int(count) {
+            mounts.append(MountInfo(statfs: buffer[index]))
+        }
+        return MountTable(mounts: mounts)
+    }
+
+    public func mount(atPath path: String) -> MountInfo? {
+        byPath[path]
+    }
+
+    public var isEmpty: Bool { byPath.isEmpty }
+}
+
+/// Decides whether the scanner may cross from one filesystem into another.
+public struct MountBoundary: Sendable {
+    public enum Decision: Equatable, Sendable {
+        case descend
+        case skip(MountKind, fsType: String?)
+    }
+
+    public let table: MountTable
+    /// Devices treated as the scan's own filesystem. For `/` this holds both the APFS system and
+    /// data volumes, which are joined by firmlinks.
+    public let rootDevices: Set<dev_t>
+    public let options: ScanOptions
+
+    public init(table: MountTable, rootDevices: Set<dev_t>, options: ScanOptions) {
+        self.table = table
+        self.rootDevices = rootDevices
+        self.options = options
+    }
+
+    /// Builds the boundary for a scan rooted at `rootPath`, reading the live mount table.
+    public static func forScan(rootPath: String, isSystemRoot: Bool, options: ScanOptions) -> MountBoundary {
+        var devices = Set<dev_t>()
+        var st = stat()
+        if stat(rootPath, &st) == 0 {
+            devices.insert(st.st_dev)
+        }
+        if isSystemRoot, stat("/System/Volumes/Data", &st) == 0 {
+            devices.insert(st.st_dev)
+        }
+        return MountBoundary(table: MountTable.current(), rootDevices: devices, options: options)
+    }
+
+    /// Classifies a mounted filesystem. An unknown filesystem is treated as network, the slow case.
+    public static func kind(of mount: MountInfo?) -> MountKind {
+        guard let mount else { return .network }
+        let type = mount.fsType.lowercased()
+        if type.hasPrefix("macfuse") || type.hasPrefix("osxfuse") || type.hasPrefix("fuse") {
+            return .fuse
+        }
+        let networkTypes: Set<String> = ["nfs", "smbfs", "afpfs", "webdav", "ftp", "cifs"]
+        if networkTypes.contains(type) || !mount.isLocal {
+            return .network
+        }
+        return .localVolume
+    }
+
+    public func allowsCrossing(into kind: MountKind) -> Bool {
+        switch kind {
+        case .network, .fuse: return options.includeNetworkAndFUSEMounts
+        case .localVolume: return options.includeOtherLocalVolumes
+        }
+    }
+
+    /// Decision for a directory entry **before** it is stat'ed: a known mount point that won't be
+    /// crossed is skipped without touching it, so a hung network mount can't block the scan.
+    public func decisionBeforeStat(path: String) -> Decision {
+        guard let mount = table.mount(atPath: path) else { return .descend }
+        return decision(for: mount)
+    }
+
+    /// Decision for a directory whose device is known. Catches mounts missing from the table,
+    /// such as ones that appeared after the scan started.
+    public func decisionAfterStat(
+        path: String,
+        device: dev_t,
+        parentDevice: dev_t,
+        mountInfo: () -> MountInfo? = { nil }
+    ) -> Decision {
+        if isSameFilesystem(device, parentDevice) {
+            return .descend
+        }
+        return decision(for: table.mount(atPath: path) ?? mountInfo())
+    }
+
+    func isSameFilesystem(_ lhs: dev_t, _ rhs: dev_t) -> Bool {
+        lhs == rhs || (rootDevices.contains(lhs) && rootDevices.contains(rhs))
+    }
+
+    private func decision(for mount: MountInfo?) -> Decision {
+        let kind = Self.kind(of: mount)
+        return allowsCrossing(into: kind) ? .descend : .skip(kind, fsType: mount?.fsType)
+    }
+}

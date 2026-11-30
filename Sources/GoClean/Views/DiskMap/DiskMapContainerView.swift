@@ -15,6 +15,11 @@ public struct DiskMapContainerView: View {
             topControlBar
             Divider()
 
+            if !viewModel.isScanningDisk, !viewModel.skippedMounts.isEmpty, viewModel.rootNode != nil {
+                skippedMountsBanner
+                Divider()
+            }
+
             if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
                 mainWorkspace(zoomNode: zoomNode)
             } else {
@@ -81,6 +86,7 @@ public struct DiskMapContainerView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(GoCleanTheme.accentTeal.opacity(0.12), in: Capsule())
+                .help("Folders open when the scan finishes")
             }
 
             Picker("View Mode", selection: $viewModel.diskMapMode) {
@@ -96,6 +102,39 @@ public struct DiskMapContainerView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    // MARK: - Skipped Mounts
+
+    private var skippedMountsBanner: some View {
+        let mounts = viewModel.skippedMounts
+        let names = mounts.prefix(3).map { $0.url.lastPathComponent }.joined(separator: ", ")
+        let more = mounts.count > 3 ? " and \(mounts.count - 3) more" : ""
+        let hasRemote = mounts.contains { $0.kind != .localVolume }
+        return HStack(spacing: 10) {
+            Image(systemName: "externaldrive.badge.xmark")
+                .foregroundStyle(GoCleanTheme.accentSky)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(mounts.count == 1 ? "1 mount point was not scanned" : "\(mounts.count) mount points were not scanned")
+                    .font(.caption.weight(.semibold))
+                Text("\(names)\(more). Click one in the list to scan it on its own.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            if hasRemote && !viewModel.includeNetworkMounts {
+                Button("Rescan Including Network & Cloud Mounts") {
+                    viewModel.rescanIncludingNetworkMounts()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(GoCleanTheme.accentSky.opacity(0.08))
     }
 
     // MARK: - Split Workspace
@@ -114,6 +153,7 @@ public struct DiskMapContainerView: View {
                     onZoomOut: { viewModel.zoomOut() },
                     onStageNode: { viewModel.stageNode($0) }
                 )
+                .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -130,6 +170,7 @@ public struct DiskMapContainerView: View {
                     onZoomIn: { viewModel.zoomTo(node: $0) },
                     onStageNode: { viewModel.stageNode($0) }
                 )
+                .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -221,10 +262,19 @@ private struct FileInspectorRow: View {
     let onSelect: () -> Void
     let onToggleStage: () -> Void
 
+    private var iconName: String {
+        switch node.unscannedMount {
+        case .network: return "network"
+        case .fuse: return "cloud"
+        case .localVolume: return "externaldrive"
+        case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "icloud" : "doc.fill")
+        }
+    }
+
     var body: some View {
         let fraction = min(1.0, Double(node.physicalSize) / Double(parentTotal))
         HStack(spacing: 10) {
-            Image(systemName: node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "icloud" : "doc.fill"))
+            Image(systemName: iconName)
                 .font(.system(size: 14))
                 .foregroundStyle(accentColor)
                 .frame(width: 20)
@@ -244,6 +294,16 @@ private struct FileInspectorRow: View {
                             .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
                             .foregroundStyle(GoCleanTheme.accentSky)
                     }
+
+                    if let mount = node.unscannedMount {
+                        Text("\(mount.displayName) · not scanned")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
+                            .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("Click to scan this mount on its own")
+                    }
                 }
 
                 GeometryReader { geo in
@@ -259,7 +319,7 @@ private struct FileInspectorRow: View {
 
             Spacer(minLength: 4)
 
-            Text(ByteFormatting.string(from: node.physicalSize))
+            Text(node.unscannedMount == nil ? ByteFormatting.string(from: node.physicalSize) : "—")
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
 
@@ -290,6 +350,7 @@ private struct FileInspectorRow: View {
                         .foregroundStyle(isStaged ? GoCleanTheme.accentEmerald : accentColor)
                 }
                 .buttonStyle(.plain)
+                .disabled(node.unscannedMount != nil)
                 .help(isStaged ? "Remove from Collector" : "Stage in Collector")
             }
         }

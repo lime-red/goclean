@@ -68,6 +68,8 @@ public struct MainSplitView: View {
                         Button("Full Disk Scan (Macintosh HD)") {
                             viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
                         }
+                        Toggle("Include Network & Cloud Mounts (Slow)", isOn: $viewModel.includeNetworkMounts)
+                            .help("Walk into NFS/SMB shares and FUSE or cloud-storage mounts found inside the scanned folder")
                         Divider()
                         Button("Choose Folder…") {
                             viewModel.pickCustomFolderAndScan()
