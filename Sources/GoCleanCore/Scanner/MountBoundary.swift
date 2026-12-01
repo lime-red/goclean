@@ -25,12 +25,17 @@ public enum MountKind: String, Sendable, Hashable, Codable {
     case network
     case fuse
     case localVolume
+    /// A File Provider folder (Dropbox, OneDrive, Google Drive, S3 clients…) under
+    /// `~/Library/CloudStorage`. It lives on the local APFS volume, but listing it can make the
+    /// provider fetch listings from the cloud.
+    case cloudStorage
 
     public var displayName: String {
         switch self {
         case .network: return "Network mount"
         case .fuse: return "FUSE / cloud mount"
         case .localVolume: return "Other volume"
+        case .cloudStorage: return "Cloud storage"
         }
     }
 }
@@ -174,7 +179,7 @@ public struct MountBoundary: Sendable {
 
     public func allowsCrossing(into kind: MountKind) -> Bool {
         switch kind {
-        case .network, .fuse: return options.includeNetworkAndFUSEMounts
+        case .network, .fuse, .cloudStorage: return options.includeNetworkAndFUSEMounts
         case .localVolume: return options.includeOtherLocalVolumes
         }
     }
@@ -195,9 +200,19 @@ public struct MountBoundary: Sendable {
         mountInfo: () -> MountInfo? = { nil }
     ) -> Decision {
         if isSameFilesystem(device, parentDevice) {
+            if Self.isCloudStorageFolder(path: path), !allowsCrossing(into: .cloudStorage) {
+                return .skip(.cloudStorage, fsType: nil)
+            }
             return .descend
         }
         return decision(for: table.mount(atPath: path) ?? mountInfo())
+    }
+
+    /// A File Provider domain folder: a direct child of some user's `Library/CloudStorage`.
+    /// These are ordinary directories on the same volume, so the device check can't see them.
+    public static func isCloudStorageFolder(path: String) -> Bool {
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.hasSuffix("/Library/CloudStorage")
     }
 
     func isSameFilesystem(_ lhs: dev_t, _ rhs: dev_t) -> Bool {

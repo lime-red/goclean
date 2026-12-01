@@ -222,7 +222,7 @@ private struct FileInspectorRow: View {
     private var iconName: String {
         switch node.unscannedMount {
         case .network: return "network"
-        case .fuse: return "cloud"
+        case .fuse, .cloudStorage: return "cloud"
         case .localVolume: return "externaldrive"
         case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "icloud" : "doc.fill")
         }

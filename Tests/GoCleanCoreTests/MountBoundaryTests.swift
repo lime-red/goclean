@@ -119,4 +119,17 @@ final class MountBoundaryTests: XCTestCase {
         }
         XCTAssertEqual(try XCTUnwrap(final).rootNode?.fileCount, 1)
     }
+
+    func testCloudStorageFoldersAreGatedLikeNetworkMounts() {
+        let b = MountBoundary(table: MountTable(mounts: []), rootDevices: [1], options: .default)
+        let s3 = "/Users/me/Library/CloudStorage/S3-S3"
+        XCTAssertEqual(b.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .skip(.cloudStorage, fsType: nil))
+        // Inside a cloud folder (a scan rooted there) and the CloudStorage folder itself are walked.
+        XCTAssertEqual(b.decisionAfterStat(path: s3 + "/bucket", device: 1, parentDevice: 1), .descend)
+        XCTAssertEqual(b.decisionAfterStat(path: "/Users/me/Library/CloudStorage", device: 1, parentDevice: 1), .descend)
+
+        let on = MountBoundary(table: MountTable(mounts: []), rootDevices: [1],
+                               options: ScanOptions(includeNetworkAndFUSEMounts: true))
+        XCTAssertEqual(on.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .descend)
+    }
 }
