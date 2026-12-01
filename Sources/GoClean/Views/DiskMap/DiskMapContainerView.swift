@@ -5,6 +5,9 @@ import SwiftUI
 /// (Orbital Map / Treemap / Tree List), live scan progress bar, and bidirectional file inspector.
 public struct DiskMapContainerView: View {
     @Bindable public var viewModel: AppViewModel
+    /// The folder whose file list was expanded past the first `listRowLimit` rows.
+    @State private var fullListNodeID: UUID?
+    private static let listRowLimit = 250
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -154,9 +157,18 @@ public struct DiskMapContainerView: View {
                     Text(zoomNode.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize))")
+                    Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    let cloudOnly = zoomNode.children.filter(\.isCloudPlaceholder)
+                    if !cloudOnly.isEmpty {
+                        let cloudBytes = cloudOnly.reduce(UInt64(0)) { $0 &+ $1.logicalSize }
+                        Label("\(cloudOnly.count.formatted()) \(cloudOnly.count == 1 ? "file is" : "files are") cloud only • \(ByteFormatting.string(from: cloudBytes)) online, not downloaded",
+                              systemImage: "cloud")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("These files take no space on this Mac, so they're listed after the downloaded files and left out of the map, which shows space used on disk.")
+                    }
                 }
                 Spacer()
                 if let target = viewModel.zoomOutTarget {
@@ -185,7 +197,9 @@ public struct DiskMapContainerView: View {
                         CloudStorageSection(viewModel: viewModel)
                             .padding(.bottom, 6)
                     }
-                    ForEach(Array(zoomNode.children.prefix(250).enumerated()), id: \.element.id) { idx, child in
+                    let showsAll = fullListNodeID == zoomNode.id
+                    let rowLimit = showsAll ? zoomNode.children.count : Self.listRowLimit
+                    ForEach(Array(zoomNode.children.prefix(rowLimit).enumerated()), id: \.element.id) { idx, child in
                         FileInspectorRow(
                             node: child,
                             parentTotal: max(1, zoomNode.physicalSize),
@@ -219,6 +233,29 @@ public struct DiskMapContainerView: View {
                                 viewModel.hoveredNodeID = nil
                             }
                         }
+                    }
+                    if zoomNode.children.count > rowLimit {
+                        let hidden = zoomNode.children.dropFirst(rowLimit)
+                        let hiddenCloudOnly = hidden.filter(\.isCloudPlaceholder).count
+                        Button {
+                            fullListNodeID = zoomNode.id
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("Show \(hidden.count.formatted()) more")
+                                    .font(.caption.weight(.semibold))
+                                Text(hiddenCloudOnly > 0
+                                     ? "Smaller items, including \(hiddenCloudOnly.formatted()) cloud-only files"
+                                     : "The smaller items in this folder")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 4)
                     }
                 }
                 .padding(10)
