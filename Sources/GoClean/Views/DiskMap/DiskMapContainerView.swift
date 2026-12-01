@@ -63,19 +63,28 @@ public struct DiskMapContainerView: View {
         let names = mounts.prefix(3).map { $0.url.lastPathComponent }.joined(separator: ", ")
         let more = mounts.count > 3 ? " and \(mounts.count - 3) more" : ""
         let hasRemote = mounts.contains { $0.kind != .localVolume }
+        let hasCloud = mounts.contains { $0.kind == .cloudStorage }
+        let atRoot = viewModel.currentZoomNode == nil || viewModel.currentZoomNode === viewModel.rootNode
         return HStack(spacing: 10) {
             Image(systemName: "externaldrive.badge.xmark")
                 .foregroundStyle(GoCleanTheme.accentSky)
             VStack(alignment: .leading, spacing: 2) {
-                Text(mounts.count == 1 ? "1 mount point was not scanned" : "\(mounts.count) mount points were not scanned")
+                Text(mounts.count == 1 ? "1 folder was not scanned" : "\(mounts.count) folders were not scanned")
                     .font(.caption.weight(.semibold))
-                Text("\(names)\(more). Click one in the list to scan it on its own.")
+                Text("\(names)\(more). Click one in the list to scan it into these results.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer()
+            if hasCloud && !atRoot && !viewModel.cloudFolders.isEmpty, let root = viewModel.rootNode {
+                Button("Show Cloud Storage") {
+                    viewModel.zoomTo(node: root)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
             if hasRemote && !viewModel.includeNetworkMounts {
                 Button("Rescan Including Network & Cloud Mounts") {
                     viewModel.rescanIncludingNetworkMounts()
@@ -168,16 +177,22 @@ public struct DiskMapContainerView: View {
 
             ScrollView {
                 LazyVStack(spacing: 4) {
+                    let _ = viewModel.treeRevision
+                    if zoomNode.parent == nil, !viewModel.cloudFolders.isEmpty {
+                        CloudStorageSection(viewModel: viewModel)
+                            .padding(.bottom, 6)
+                    }
                     ForEach(Array(zoomNode.children.prefix(250).enumerated()), id: \.element.id) { idx, child in
                         FileInspectorRow(
                             node: child,
                             parentTotal: max(1, zoomNode.physicalSize),
                             accentColor: GoCleanTheme.orbitalColor(for: child, ringDepth: 0, siblingIndex: idx),
                             isHovered: viewModel.hoveredNodeID == child.id,
-                            isStillScanning: viewModel.isScanningDisk
+                            isStillScanning: viewModel.scanningMountPath.map { $0 == child.url.path }
+                                ?? (viewModel.isScanningDisk
                                 && child.isDirectory
                                 && child.unscannedMount == nil
-                                && !(viewModel.scanProgress?.completedTopLevelIDs.contains(child.id) ?? false),
+                                && !(viewModel.scanProgress?.completedTopLevelIDs.contains(child.id) ?? false)),
                             isStaged: viewModel.isStaged(url: child.url),
                             onSelect: {
                                 if child.isDirectory {
@@ -224,7 +239,7 @@ private struct FileInspectorRow: View {
         case .network: return "network"
         case .fuse, .cloudStorage: return "cloud"
         case .localVolume: return "externaldrive"
-        case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "icloud" : "doc.fill")
+        case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "cloud" : "doc.fill")
         }
     }
 
@@ -250,12 +265,13 @@ private struct FileInspectorRow: View {
                     }
 
                     if node.isCloudPlaceholder {
-                        Text("iCloud")
+                        Text("Cloud only")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
                             .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("Not downloaded: stored in the cloud, it takes no space on this Mac")
                     }
 
                     if let mount = node.unscannedMount {
@@ -265,7 +281,7 @@ private struct FileInspectorRow: View {
                             .padding(.vertical, 1)
                             .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
                             .foregroundStyle(GoCleanTheme.accentSky)
-                            .help("Click to scan this mount on its own")
+                            .help("Click to scan it into these results")
                     }
                 }
 

@@ -225,6 +225,45 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         }
     }
 
+    /// Swaps `old` (a direct child) for `new`, typically a placeholder for the scan of that folder,
+    /// and carries the size difference up to the root. Returns false when `old` isn't a child.
+    @discardableResult
+    public func replaceChild(_ old: FileNode, with new: FileNode) -> Bool {
+        guard let index = children.firstIndex(where: { $0 === old }) else { return false }
+        new.parent = self
+        children[index] = new
+        let oldFiles = old.isDirectory ? old.fileCount : 1
+        let newFiles = new.isDirectory ? new.fileCount : 1
+        var cursor: FileNode? = self
+        while let node = cursor {
+            node.physicalSize = node.physicalSize &- old.physicalSize &+ new.physicalSize
+            node.logicalSize = node.logicalSize &- old.logicalSize &+ new.logicalSize
+            node.fileCount = max(0, node.fileCount - oldFiles + newFiles)
+            node.children.sort { lhs, rhs in
+                if lhs.physicalSize != rhs.physicalSize {
+                    return lhs.physicalSize > rhs.physicalSize
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            cursor = node.parent
+        }
+        return true
+    }
+
+    /// The node for `path` inside this subtree, found by walking path components from this node's URL.
+    public func descendant(atPath path: String) -> FileNode? {
+        let base = url.standardizedFileURL.path
+        if path == base { return self }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        var node = self
+        for component in path.dropFirst(prefix.count).split(separator: "/") {
+            guard let next = node.children.first(where: { $0.name == component }) else { return nil }
+            node = next
+        }
+        return node
+    }
+
     /// Depth-first traversal yielding every node in this subtree.
     public func walk(_ visitor: (FileNode) -> Bool) {
         guard visitor(self) else { return }

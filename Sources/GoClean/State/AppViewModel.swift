@@ -100,6 +100,29 @@ public final class AppViewModel {
         }
     }
 
+    /// Cloud storage folders (`~/Library/CloudStorage/<provider>`) the user chose to include in every
+    /// scan. The others are discovered and listed as not scanned.
+    public var includedCloudFolders: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "GoClean.includedCloudFolders") ?? []
+    ) {
+        didSet {
+            UserDefaults.standard.set(includedCloudFolders.sorted(), forKey: "GoClean.includedCloudFolders")
+        }
+    }
+    /// Cloud storage providers found inside the current scan's folder, as Finder lists them under Locations.
+    public var cloudFolders: [CloudStorageFolder] = []
+    /// The not-scanned folder currently being scanned into the existing results, if any.
+    public var scanningMountPath: String?
+    /// Bumped whenever a scanned folder is grafted into the tree, so views showing sizes refresh.
+    public var treeRevision = 0
+
+    private var currentScanOptions: ScanOptions {
+        ScanOptions(
+            includeNetworkAndFUSEMounts: includeNetworkMounts,
+            includedCloudFolders: includedCloudFolders
+        )
+    }
+
     /// Briefly true after a folder click was held back because a scan is running.
     public var showScanClickHint: Bool = false
     @ObservationIgnored private var scanClickHintGeneration = 0
@@ -196,13 +219,15 @@ public final class AppViewModel {
         hoveredNodeID = nil
         selectedNodeID = nil
         skippedMounts = []
+        scanningMountPath = nil
+        cloudFolders = Self.cloudFolders(inside: target)
 
         if navigateToMap {
             selectedSection = .diskMap
         }
 
         let engine = scanEngine
-        let options = ScanOptions(includeNetworkAndFUSEMounts: includeNetworkMounts)
+        let options = currentScanOptions
         diskScanTask = Task {
             do {
                 for try await progress in engine.scan(url: target, options: options) {
@@ -234,6 +259,80 @@ public final class AppViewModel {
         diskScanTask?.cancel()
         diskScanTask = nil
         isScanningDisk = false
+        scanningMountPath = nil
+    }
+
+    /// The current user's cloud storage folders, when `target` contains them.
+    private static func cloudFolders(inside target: URL) -> [CloudStorageFolder] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let targetPath = target.path == "/" ? "/" : target.path + "/"
+        guard (home.path + "/").hasPrefix(targetPath) || home.path == target.path else { return [] }
+        return MountBoundary.cloudStorageFolders(home: home)
+    }
+
+    /// The node for a cloud storage folder in the current results, scanned or not.
+    public func node(for folder: CloudStorageFolder) -> FileNode? {
+        _ = treeRevision
+        return rootNode?.descendant(atPath: folder.path)
+    }
+
+    /// Includes or excludes a cloud storage folder in every future scan. Including one that the
+    /// current results haven't scanned scans it now, into those results.
+    public func setCloudFolder(_ folder: CloudStorageFolder, included: Bool) {
+        if included {
+            includedCloudFolders.insert(folder.path)
+            if let node = node(for: folder), node.unscannedMount != nil {
+                scanMountInPlace(node)
+            }
+        } else {
+            includedCloudFolders.remove(folder.path)
+        }
+    }
+
+    /// Scans a folder the last scan skipped (a mount point or cloud storage folder) and slots the
+    /// result into the existing tree, so the breadcrumbs back to the scan's root keep working.
+    public func scanMountInPlace(_ placeholder: FileNode) {
+        guard placeholder.unscannedMount != nil, !isScanningDisk else { return }
+        guard let parent = placeholder.parent else {
+            startDiskScan(url: placeholder.url, navigateToMap: false)
+            return
+        }
+        let target = placeholder.url.standardizedFileURL
+        diskScanTask?.cancel()
+        scanErrorMessage = nil
+        isScanningDisk = true
+        scanningMountPath = target.path
+        hoveredNodeID = nil
+        selectedNodeID = placeholder.id
+
+        let engine = scanEngine
+        let options = currentScanOptions
+        diskScanTask = Task {
+            defer {
+                self.isScanningDisk = false
+                self.scanningMountPath = nil
+            }
+            do {
+                var finished: ScanProgress?
+                for try await progress in engine.scan(url: target, options: options) {
+                    self.scanProgress = progress
+                    if progress.isComplete {
+                        finished = progress
+                    }
+                }
+                guard let finished, let scanned = finished.rootNode,
+                      parent.replaceChild(placeholder, with: scanned) else { return }
+                self.skippedMounts.removeAll { $0.path == target.path }
+                self.skippedMounts.append(contentsOf: finished.skippedMounts)
+                self.treeRevision += 1
+                self.selectedNodeID = nil
+                self.currentZoomNode = scanned
+            } catch is CancellationError {
+                // The placeholder stays in place.
+            } catch {
+                self.scanErrorMessage = error.localizedDescription
+            }
+        }
     }
 
     public func pickCustomFolderAndScan() {
@@ -259,9 +358,9 @@ public final class AppViewModel {
             selectedNodeID = node.id
             return
         }
-        // An unscanned mount point opens by scanning it as its own root.
+        // An unscanned mount point or cloud folder opens by scanning it into the current results.
         if node.unscannedMount != nil, !isScanningDisk {
-            startDiskScan(url: node.url, navigateToMap: false)
+            scanMountInPlace(node)
             return
         }
         // Mid-scan nodes are shallow snapshots without children; the next progress tick would undo

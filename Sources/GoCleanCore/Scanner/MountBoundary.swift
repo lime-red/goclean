@@ -11,10 +11,18 @@ public struct ScanOptions: Sendable, Equatable {
     public var includeNetworkAndFUSEMounts: Bool
     /// Walk into other local volumes mounted inside the scanned tree (disk images, external drives).
     public var includeOtherLocalVolumes: Bool
+    /// Cloud storage folders (paths of `~/Library/CloudStorage/<provider>`) the user chose to include
+    /// in every scan, even while `includeNetworkAndFUSEMounts` is off.
+    public var includedCloudFolders: Set<String>
 
-    public init(includeNetworkAndFUSEMounts: Bool = false, includeOtherLocalVolumes: Bool = false) {
+    public init(
+        includeNetworkAndFUSEMounts: Bool = false,
+        includeOtherLocalVolumes: Bool = false,
+        includedCloudFolders: Set<String> = []
+    ) {
         self.includeNetworkAndFUSEMounts = includeNetworkAndFUSEMounts
         self.includeOtherLocalVolumes = includeOtherLocalVolumes
+        self.includedCloudFolders = includedCloudFolders
     }
 
     public static let `default` = ScanOptions()
@@ -53,6 +61,33 @@ public struct SkippedMount: Sendable, Hashable, Identifiable {
         self.path = path
         self.kind = kind
         self.fsType = fsType
+    }
+}
+
+/// A File Provider folder under `~/Library/CloudStorage`, named `<Provider>` or `<Provider>-<account>`.
+public struct CloudStorageFolder: Sendable, Hashable, Identifiable {
+    public let path: String
+
+    public init(path: String) {
+        self.path = path
+    }
+
+    public var id: String { path }
+    public var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+    public var folderName: String { (path as NSString).lastPathComponent }
+
+    /// "Google Drive" for `GoogleDrive-name@example.com`.
+    public var providerName: String {
+        let raw = folderName.split(separator: "-", maxSplits: 1).first.map(String.init) ?? folderName
+        let known = ["GoogleDrive": "Google Drive", "OneDrive": "OneDrive", "iCloudDrive": "iCloud Drive"]
+        if let name = known[raw] { return name }
+        return raw
+    }
+
+    /// "name@example.com" for `GoogleDrive-name@example.com`; nil when the folder has no account part.
+    public var accountName: String? {
+        let parts = folderName.split(separator: "-", maxSplits: 1)
+        return parts.count == 2 ? String(parts[1]) : nil
     }
 }
 
@@ -200,7 +235,9 @@ public struct MountBoundary: Sendable {
         mountInfo: () -> MountInfo? = { nil }
     ) -> Decision {
         if isSameFilesystem(device, parentDevice) {
-            if Self.isCloudStorageFolder(path: path), !allowsCrossing(into: .cloudStorage) {
+            if Self.isCloudStorageFolder(path: path),
+               !allowsCrossing(into: .cloudStorage),
+               !options.includedCloudFolders.contains(path) {
                 return .skip(.cloudStorage, fsType: nil)
             }
             return .descend
@@ -213,6 +250,24 @@ public struct MountBoundary: Sendable {
     public static func isCloudStorageFolder(path: String) -> Bool {
         let parent = (path as NSString).deletingLastPathComponent
         return parent.hasSuffix("/Library/CloudStorage")
+    }
+
+    /// The cloud storage folders of the user whose home folder is `home`, as Finder lists them under
+    /// Locations. Reads one directory; the providers' own folders aren't listed.
+    public static func cloudStorageFolders(home: URL) -> [CloudStorageFolder] {
+        let base = home.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
+        return names
+            .filter { !$0.hasPrefix(".") }
+            .compactMap { name -> CloudStorageFolder? in
+                var isDir: ObjCBool = false
+                let path = base.appendingPathComponent(name).path
+                guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+                    return nil
+                }
+                return CloudStorageFolder(path: path)
+            }
+            .sorted { $0.providerName.localizedCaseInsensitiveCompare($1.providerName) == .orderedAscending }
     }
 
     func isSameFilesystem(_ lhs: dev_t, _ rhs: dev_t) -> Bool {

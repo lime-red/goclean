@@ -12,6 +12,9 @@ struct SettingsView: View {
                     When off, disk scans stay on the disk they start on. NFS/SMB shares, FUSE and \
                     cloud-storage mounts and other volumes found inside the scanned folder are listed \
                     as not scanned instead. Turning this on can make scans much slower.
+
+                    To include just some cloud storage providers, use the switches under Cloud Storage \
+                    at the top of the Disk Map's file list. GoClean remembers them for later scans.
                     """)
                     .font(.caption)
                     .foregroundStyle(.secondary)

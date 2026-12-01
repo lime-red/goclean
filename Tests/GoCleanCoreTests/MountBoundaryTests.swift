@@ -132,4 +132,50 @@ final class MountBoundaryTests: XCTestCase {
                                options: ScanOptions(includeNetworkAndFUSEMounts: true))
         XCTAssertEqual(on.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .descend)
     }
+
+    func testIncludedCloudFolderIsScannedWithoutTheGlobalSetting() {
+        let s3 = "/Users/me/Library/CloudStorage/S3-S3"
+        let dropbox = "/Users/me/Library/CloudStorage/Dropbox"
+        let b = MountBoundary(table: MountTable(mounts: []), rootDevices: [1],
+                              options: ScanOptions(includedCloudFolders: [dropbox]))
+        XCTAssertEqual(b.decisionAfterStat(path: dropbox, device: 1, parentDevice: 1), .descend)
+        XCTAssertEqual(b.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .skip(.cloudStorage, fsType: nil))
+    }
+
+    func testCloudStorageFolderNames() {
+        let google = CloudStorageFolder(path: "/Users/me/Library/CloudStorage/GoogleDrive-me@example.com")
+        XCTAssertEqual(google.providerName, "Google Drive")
+        XCTAssertEqual(google.accountName, "me@example.com")
+        let dropbox = CloudStorageFolder(path: "/Users/me/Library/CloudStorage/Dropbox")
+        XCTAssertEqual(dropbox.providerName, "Dropbox")
+        XCTAssertNil(dropbox.accountName)
+    }
+
+    func testReplaceChildGraftsSubtreeAndUpdatesTotals() {
+        let root = FileNode(name: "me", isDirectory: true, rootBaseURL: URL(fileURLWithPath: "/Users/me"))
+        let library = FileNode(name: "Library", isDirectory: true, parent: root)
+        let cloud = FileNode(name: "CloudStorage", isDirectory: true, parent: library)
+        let placeholder = FileNode(name: "Dropbox", isDirectory: true, unscannedMount: .cloudStorage, parent: cloud)
+        let doc = FileNode(name: "a.txt", isDirectory: false, physicalSize: 10, logicalSize: 10, parent: root)
+        cloud.children = [placeholder]
+        library.children = [cloud]
+        root.children = [doc, library]
+        root.finalizeTree()
+        XCTAssertEqual(root.physicalSize, 10)
+
+        let scanned = FileNode(name: "Dropbox", isDirectory: true,
+                               rootBaseURL: URL(fileURLWithPath: "/Users/me/Library/CloudStorage/Dropbox"))
+        let file = FileNode(name: "big.bin", isDirectory: false, physicalSize: 500, logicalSize: 500, parent: scanned)
+        scanned.children = [file]
+        scanned.finalizeTree()
+
+        XCTAssertTrue(cloud.replaceChild(placeholder, with: scanned))
+        XCTAssertTrue(scanned.parent === cloud)
+        XCTAssertEqual(root.physicalSize, 510)
+        XCTAssertEqual(root.fileCount, 2)
+        XCTAssertTrue(root.children.first === library, "re-sorted by size")
+        XCTAssertEqual(scanned.breadcrumbChain.map(\.name), ["me", "Library", "CloudStorage", "Dropbox"])
+        XCTAssertTrue(root.descendant(atPath: "/Users/me/Library/CloudStorage/Dropbox/big.bin") === file)
+        XCTAssertEqual(file.url.path, "/Users/me/Library/CloudStorage/Dropbox/big.bin")
+    }
 }
