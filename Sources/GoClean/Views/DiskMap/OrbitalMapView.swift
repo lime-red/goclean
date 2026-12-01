@@ -259,7 +259,7 @@ public struct OrbitalMapView: View {
             .frame(width: hubRadius * 1.92, height: hubRadius * 1.92)
         }
         .buttonStyle(.plain)
-        .help(canZoomOut ? "Click center hub to zoom out to parent folder" : rootNode.url.path)
+        .help(canZoomOut ? "Click the centre to go back" : rootNode.url.path)
     }
 
     // MARK: - Hover Telemetry HUD

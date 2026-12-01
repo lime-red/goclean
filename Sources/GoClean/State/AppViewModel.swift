@@ -87,6 +87,9 @@ public final class AppViewModel {
     public var scanProgress: ScanProgress?
     public var rootNode: FileNode?
     public var currentZoomNode: FileNode?
+    /// Folders the map showed before the current one, most recent last, for the Back button.
+    private var zoomHistory: [FileNode] = []
+    private static let maxZoomHistory = 100
     /// The map item under the pointer. Writes are ignored while the pointer is over the Collector,
     /// so the map underneath an expanded Collector doesn't light up.
     public var hoveredNodeID: UUID? {
@@ -240,6 +243,7 @@ public final class AppViewModel {
         selectedNodeID = nil
         skippedMounts = []
         scanningMountPath = nil
+        zoomHistory = []
         cloudFolders = Self.cloudFolders(inside: target)
 
         if navigateToMap {
@@ -345,8 +349,9 @@ public final class AppViewModel {
                 self.skippedMounts.removeAll { $0.path == target.path }
                 self.skippedMounts.append(contentsOf: finished.skippedMounts)
                 self.treeRevision += 1
-                self.selectedNodeID = nil
-                self.currentZoomNode = scanned
+                // Opening the scanned folder is a step forward: Back returns to where it was clicked.
+                self.navigate(to: scanned)
+                self.pruneZoomHistory()
             } catch is CancellationError {
                 // The placeholder stays in place.
             } catch {
@@ -390,9 +395,7 @@ public final class AppViewModel {
             flashScanClickHint()
             return
         }
-        currentZoomNode = node
-        hoveredNodeID = nil
-        selectedNodeID = nil
+        navigate(to: node)
     }
 
     private func flashScanClickHint() {
@@ -407,12 +410,72 @@ public final class AppViewModel {
         }
     }
 
+    /// Moves the map to `node`, remembering where it was so `zoomOut()` can return there.
+    private func navigate(to node: FileNode) {
+        if let current = currentZoomNode, current !== node {
+            zoomHistory.append(current)
+            if zoomHistory.count > Self.maxZoomHistory {
+                zoomHistory.removeFirst(zoomHistory.count - Self.maxZoomHistory)
+            }
+        }
+        currentZoomNode = node
+        hoveredNodeID = nil
+        selectedNodeID = nil
+    }
+
+    /// The folder `zoomOut()` will show: the last one visited, or with no history the current
+    /// folder's parent. The history is pruned whenever the tree changes, so this stays cheap enough
+    /// to read while rendering.
+    public var zoomOutTarget: FileNode? {
+        zoomHistory.last ?? currentZoomNode?.parent
+    }
+
+    /// True when `zoomOut()` returns to a visited folder rather than the parent folder.
+    public var zoomOutGoesBack: Bool {
+        !zoomHistory.isEmpty
+    }
+
+    /// Drops visited folders that are no longer in the results (deleted, or a placeholder that a
+    /// scan replaced) and repeats left behind by that.
+    private func pruneZoomHistory() {
+        var kept: [FileNode] = []
+        for node in zoomHistory where isInCurrentTree(node) && kept.last !== node {
+            kept.append(node)
+        }
+        while kept.last === currentZoomNode, !kept.isEmpty { kept.removeLast() }
+        zoomHistory = kept
+    }
+
+    /// Goes back to the previously visited folder, like a browser's Back button. With no history
+    /// (straight after a scan) it goes up to the parent folder instead.
     public func zoomOut() {
+        while let previous = zoomHistory.popLast() {
+            if isInCurrentTree(previous), previous !== currentZoomNode {
+                currentZoomNode = previous
+                hoveredNodeID = nil
+                selectedNodeID = nil
+                return
+            }
+        }
         if let parent = currentZoomNode?.parent {
             currentZoomNode = parent
             hoveredNodeID = nil
             selectedNodeID = nil
         }
+    }
+
+    /// Whether `node` is still part of the scan results (deleted items and replaced placeholders
+    /// are not).
+    private func isInCurrentTree(_ node: FileNode) -> Bool {
+        guard let root = rootNode else { return false }
+        var cursor: FileNode? = node
+        while let current = cursor {
+            if current === root { return true }
+            guard let parent = current.parent,
+                  parent.children.contains(where: { $0 === current }) else { return false }
+            cursor = parent
+        }
+        return false
     }
 
     // MARK: - Smart Buckets Orchestration
@@ -665,6 +728,7 @@ public final class AppViewModel {
                 rootNode.removeNode(at: URL(fileURLWithPath: path))
             }
         }
+        pruneZoomHistory()
 
         // Prune bucket results
         orphanGroups = orphanGroups.compactMap { group in

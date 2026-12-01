@@ -109,7 +109,7 @@ public struct DiskMapContainerView: View {
                     rootNode: zoomNode,
                     hoveredNodeID: $viewModel.hoveredNodeID,
                     selectedNodeID: $viewModel.selectedNodeID,
-                    canZoomOut: zoomNode.parent != nil,
+                    canZoomOut: viewModel.zoomOutTarget != nil,
                     onZoomIn: { viewModel.zoomTo(node: $0) },
                     onZoomOut: { viewModel.zoomOut() },
                     onStageNode: { viewModel.stageNode($0) }
@@ -159,14 +159,17 @@ public struct DiskMapContainerView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if zoomNode.parent != nil {
+                if let target = viewModel.zoomOutTarget {
+                    let goesBack = viewModel.zoomOutGoesBack
                     Button {
                         viewModel.zoomOut()
                     } label: {
-                        Label("Up", systemImage: "arrow.up.left")
+                        Label(goesBack ? "Back" : "Up",
+                              systemImage: goesBack ? "chevron.backward" : "arrow.up.left")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help(goesBack ? "Back to \(target.name)" : "Up to \(target.name)")
                 }
             }
             .padding(.horizontal, 14)
