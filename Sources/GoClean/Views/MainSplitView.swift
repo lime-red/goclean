@@ -342,9 +342,34 @@ private struct CleanupToastView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(result.mode == .moveToTrash ? "Moved to Trash" : "Permanently Erased")
                         .font(.subheadline.weight(.semibold))
-                    Text("\(result.succeededURLs.count) items • \(ByteFormatting.string(from: result.freedBytes)) freed\(result.failures.isEmpty ? "" : " • \(result.failures.count) failed")")
+                    Text("\(result.succeededURLs.count) \(result.succeededURLs.count == 1 ? "item" : "items") • \(ByteFormatting.string(from: result.freedBytes)) freed\(result.failures.isEmpty ? "" : " • \(result.failures.count) failed")")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+
+                    if !result.failures.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(result.failures.prefix(Self.maxListedFailures)) { failure in
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(failure.url.lastPathComponent)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(failure.reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                }
+                                .help(failure.url.path)
+                            }
+                            if result.failures.count > Self.maxListedFailures {
+                                Text("and \(result.failures.count - Self.maxListedFailures) more")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .textSelection(.enabled)
+                    }
                 }
 
                 Button(action: onDismiss) {
@@ -355,8 +380,10 @@ private struct CleanupToastView: View {
                 .buttonStyle(.plain)
             }
         }
-        .frame(maxWidth: 380)
+        .frame(maxWidth: 420)
     }
+
+    private static let maxListedFailures = 4
 }
 
 /// Guided modal helping users add locally-built `GoClean.app` into macOS Full Disk Access.

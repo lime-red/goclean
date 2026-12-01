@@ -164,7 +164,7 @@ public struct CleanupExecutor: Sendable {
                 succeeded.append(item.url)
                 freed &+= item.size
             } catch {
-                failures.append(.init(url: item.url, reason: error.localizedDescription))
+                failures.append(.init(url: item.url, reason: Self.failureReason(for: error)))
             }
         }
 
@@ -174,6 +174,24 @@ public struct CleanupExecutor: Sendable {
             failures: failures,
             mode: mode
         )
+    }
+
+    /// A readable reason for a failed delete. Foundation's message is often just "couldn't be moved
+    /// to the Trash", so the underlying error is appended when it says something more.
+    public static func failureReason(for error: Error) -> String {
+        let nsError = error as NSError
+        var reason = nsError.localizedDescription
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            let detail = underlying.localizedDescription
+            if !detail.isEmpty, !reason.contains(detail) {
+                reason += " (\(detail))"
+            } else {
+                reason += " (\(underlying.domain) \(underlying.code))"
+            }
+        } else {
+            reason += " (\(nsError.domain) \(nsError.code))"
+        }
+        return reason
     }
 
     /// Uninstalls an `InstalledApplication` using its native strategy (Homebrew or Trash) plus selected leftovers.

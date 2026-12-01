@@ -87,7 +87,24 @@ public final class AppViewModel {
     public var scanProgress: ScanProgress?
     public var rootNode: FileNode?
     public var currentZoomNode: FileNode?
-    public var hoveredNodeID: UUID?
+    /// The map item under the pointer. Writes are ignored while the pointer is over the Collector,
+    /// so the map underneath an expanded Collector doesn't light up.
+    public var hoveredNodeID: UUID? {
+        get { hoveredNodeStorage }
+        set {
+            let value = isPointerOverCollector ? nil : newValue
+            if hoveredNodeStorage != value { hoveredNodeStorage = value }
+        }
+    }
+    private var hoveredNodeStorage: UUID?
+    /// True while the pointer is over the Collector dock or its expanded queue. Set with
+    /// `setPointerOverCollector(_:)`.
+    public private(set) var isPointerOverCollector: Bool = false
+
+    public func setPointerOverCollector(_ isOver: Bool) {
+        if isOver { hoveredNodeStorage = nil }
+        if isPointerOverCollector != isOver { isPointerOverCollector = isOver }
+    }
     public var selectedNodeID: UUID?
     public var diskMapMode: DiskMapViewMode = .orbital
     public var scanErrorMessage: String?
@@ -167,6 +184,9 @@ public final class AppViewModel {
     public var isCollectorExpanded: Bool = false
     public var isExecutingCleanup: Bool = false
     public var lastCleanupResult: CleanupExecutionResult?
+    /// Why the last cleanup couldn't remove a staged item, keyed by the item's id (its path).
+    /// Shown on the item's row in the Collector until it is removed, retried or unstaged.
+    public var cleanupFailureReasons: [String: String] = [:]
     public var alertMessage: String?
 
     // MARK: - Engines
@@ -579,10 +599,12 @@ public final class AppViewModel {
 
     public func unstage(id: String) {
         stagedItems.removeAll { $0.id == id }
+        cleanupFailureReasons[id] = nil
     }
 
     public func clearCollector() {
         stagedItems.removeAll()
+        cleanupFailureReasons.removeAll()
         isCollectorExpanded = false
     }
 
@@ -596,10 +618,17 @@ public final class AppViewModel {
         stagedItems.removeAll { succeededSet.contains($0.id) }
         pruneDeletedPaths(succeededSet)
 
+        cleanupFailureReasons = Dictionary(
+            result.failures.map { ($0.url.standardizedFileURL.path, $0.reason) },
+            uniquingKeysWith: { first, _ in first }
+        )
         lastCleanupResult = result
         isExecutingCleanup = false
         if stagedItems.isEmpty {
             isCollectorExpanded = false
+        } else if !result.failures.isEmpty {
+            // Open the queue so the items that are still there show why.
+            isCollectorExpanded = true
         }
         refreshEnvironment()
     }

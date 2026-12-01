@@ -20,6 +20,10 @@ public struct CollectorDockView: View {
 
             dockBar
         }
+        // Claim the pointer so the Disk Map underneath doesn't react to hovering the Collector.
+        .contentShape(Rectangle())
+        .onHover { viewModel.setPointerOverCollector($0) }
+        .onDisappear { viewModel.setPointerOverCollector(false) }
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: viewModel.isCollectorExpanded)
         .confirmationDialog(
             "Permanently Erase \(viewModel.stagedItems.count) Items?",
@@ -72,11 +76,16 @@ public struct CollectorDockView: View {
                         Image(systemName: viewModel.isCollectorExpanded ? "chevron.down" : "chevron.up")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+
+                        Spacer(minLength: 0)
                     }
+                    // The whole area left of the buttons toggles the queue, not just the text and glyphs.
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-
-                Spacer()
+                .help(viewModel.isCollectorExpanded ? "Hide the staged items" : "Show the staged items")
 
                 Button("Clear") {
                     viewModel.clearCollector()
@@ -131,9 +140,12 @@ public struct CollectorDockView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(viewModel.stagedItems) { item in
+                            let failure = viewModel.cleanupFailureReasons[item.id]
                             HStack(spacing: 10) {
-                                Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
-                                    .foregroundStyle(GoCleanTheme.accentCoral)
+                                Image(systemName: failure != nil
+                                      ? "exclamationmark.triangle.fill"
+                                      : (item.isDirectory ? "folder.fill" : "doc.fill"))
+                                    .foregroundStyle(failure != nil ? GoCleanTheme.accentAmber : GoCleanTheme.accentCoral)
                                     .frame(width: 18)
 
                                 VStack(alignment: .leading, spacing: 1) {
@@ -145,6 +157,14 @@ public struct CollectorDockView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                    if let failure {
+                                        Text("Not removed: \(failure)")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(GoCleanTheme.accentAmber)
+                                            .lineLimit(2)
+                                            .textSelection(.enabled)
+                                            .help(failure)
+                                    }
                                 }
 
                                 Spacer()
@@ -177,5 +197,6 @@ public struct CollectorDockView: View {
                 .frame(maxHeight: 210)
             }
         }
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
