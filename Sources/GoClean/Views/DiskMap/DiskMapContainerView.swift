@@ -66,7 +66,6 @@ public struct DiskMapContainerView: View {
         let names = mounts.prefix(3).map { $0.url.lastPathComponent }.joined(separator: ", ")
         let more = mounts.count > 3 ? " and \(mounts.count - 3) more" : ""
         let hasRemote = mounts.contains { $0.kind != .localVolume }
-        let hasCloud = mounts.contains { $0.kind == .cloudStorage }
         let atRoot = viewModel.currentZoomNode == nil || viewModel.currentZoomNode === viewModel.rootNode
         return HStack(spacing: 10) {
             Image(systemName: "externaldrive.badge.xmark")
@@ -81,8 +80,9 @@ public struct DiskMapContainerView: View {
                     .truncationMode(.middle)
             }
             Spacer()
-            if hasCloud && !atRoot && !viewModel.cloudFolders.isEmpty, let root = viewModel.rootNode {
-                Button("Show Cloud Storage") {
+            if !atRoot && (!viewModel.cloudFolders.isEmpty || !viewModel.mountLocations.isEmpty),
+               let root = viewModel.rootNode {
+                Button("Show Locations") {
                     viewModel.zoomTo(node: root)
                 }
                 .buttonStyle(.bordered)
@@ -160,17 +160,31 @@ public struct DiskMapContainerView: View {
                     Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    let cloudOnly = zoomNode.children.filter(\.isCloudPlaceholder)
-                    if !cloudOnly.isEmpty {
-                        let cloudBytes = cloudOnly.reduce(UInt64(0)) { $0 &+ $1.logicalSize }
-                        Label("\(cloudOnly.count.formatted()) \(cloudOnly.count == 1 ? "file is" : "files are") cloud only • \(ByteFormatting.string(from: cloudBytes)) online, not downloaded",
-                              systemImage: "cloud")
+                    let tally = zoomNode.cloudTally
+                    if tally.cloudOnlyFiles > 0 {
+                        let online = ByteFormatting.string(from: tally.cloudOnlyBytes)
+                        let total = tally.cloudOnlyFiles + tally.downloadedFiles
+                        Label(tally.downloadedFiles == 0
+                              ? "All \(tally.cloudOnlyFiles.formatted()) \(tally.cloudOnlyFiles == 1 ? "file is" : "files are") cloud only • \(online) online"
+                              : "Partly downloaded: \(tally.downloadedFiles.formatted()) of \(total.formatted()) files on this Mac • \(online) more online",
+                              systemImage: tally.downloadedFiles == 0 ? "cloud" : "icloud.and.arrow.down")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(GoCleanTheme.accentSky)
-                            .help("These files take no space on this Mac, so they're listed after the downloaded files and left out of the map, which shows space used on disk.")
+                            .help("Counts every file in this folder and the folders inside it, apart from Finder's own .DS_Store files. Cloud-only files take no space on this Mac, so they're listed after the downloaded files and left out of the map, which shows space used on disk.")
                     }
                 }
                 Spacer()
+                if zoomNode.unscannedMount == nil {
+                    Button {
+                        viewModel.rescanCurrentFolder()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.isScanningDisk)
+                    .help(zoomNode.parent == nil ? "Rescan \(zoomNode.name)" : "Rescan \(zoomNode.name), keeping the rest of the results")
+                }
                 if let target = viewModel.zoomOutTarget {
                     let goesBack = viewModel.zoomOutGoesBack
                     Button {
@@ -193,9 +207,27 @@ public struct DiskMapContainerView: View {
             ScrollView {
                 LazyVStack(spacing: 4) {
                     let _ = viewModel.treeRevision
-                    if zoomNode.parent == nil, !viewModel.cloudFolders.isEmpty {
-                        CloudStorageSection(viewModel: viewModel)
+                    if zoomNode.parent == nil {
+                        if !viewModel.cloudFolders.isEmpty {
+                            LocationsSection(
+                                viewModel: viewModel,
+                                title: "Cloud Storage",
+                                systemImage: "cloud",
+                                expandedKey: "GoClean.cloudSectionExpanded",
+                                items: viewModel.cloudFolders.map(ScanLocationItem.init(cloudFolder:))
+                            )
                             .padding(.bottom, 6)
+                        }
+                        if !viewModel.mountLocations.isEmpty {
+                            LocationsSection(
+                                viewModel: viewModel,
+                                title: viewModel.mountLocations.allSatisfy { $0.kind == .network } ? "Network" : "Network & Volumes",
+                                systemImage: "network",
+                                expandedKey: "GoClean.networkSectionExpanded",
+                                items: viewModel.mountLocations.map(ScanLocationItem.init(mount:))
+                            )
+                            .padding(.bottom, 6)
+                        }
                     }
                     let showsAll = fullListNodeID == zoomNode.id
                     let rowLimit = showsAll ? zoomNode.children.count : Self.listRowLimit
@@ -304,14 +336,16 @@ private struct FileInspectorRow: View {
                             .help("Still scanning this folder")
                     }
 
-                    if node.isCloudPlaceholder {
+                    if node.isCloudPlaceholder || node.isEntirelyCloudOnly {
                         Text("Cloud only")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
                             .foregroundStyle(GoCleanTheme.accentSky)
-                            .help("Not downloaded: stored in the cloud, it takes no space on this Mac")
+                            .help(node.isDirectory
+                                  ? "Nothing in this folder is downloaded: all \(node.cloudTally.cloudOnlyFiles.formatted()) files inside are stored in the cloud (worked out from its contents)"
+                                  : "Not downloaded: stored in the cloud, it takes no space on this Mac")
                     }
 
                     if let mount = node.unscannedMount {

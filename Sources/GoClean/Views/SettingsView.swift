@@ -13,8 +13,9 @@ struct SettingsView: View {
                     cloud-storage mounts and other volumes found inside the scanned folder are listed \
                     as not scanned instead. Turning this on can make scans much slower.
 
-                    To include just some cloud storage providers, use the switches under Cloud Storage \
-                    at the top of the Disk Map's file list. GoClean remembers them for later scans.
+                    To include just some cloud storage providers or network shares, use their switches \
+                    under Cloud Storage and Network at the top of the Disk Map's file list. GoClean \
+                    remembers them for later scans.
                     """)
                     .font(.caption)
                     .foregroundStyle(.secondary)

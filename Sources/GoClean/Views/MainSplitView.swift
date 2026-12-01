@@ -217,31 +217,16 @@ public struct MainSplitView: View {
     }
 
     private func sidebarRow(_ section: SidebarSection, accent: Color, isBusy: Bool = false) -> some View {
-        let badgeBytes = viewModel.sidebarBadgeBytes(for: section)
-        return HStack(spacing: 9) {
-            Image(systemName: section.systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(width: 20)
-
-            Text(section.rawValue)
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if isBusy {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if badgeBytes > 0 {
-                Text(ByteFormatting.string(from: badgeBytes))
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-            }
-        }
+        // The Disk Map row offers a rescan of the last scan on hover, once there are results.
+        let canRescan = section == .diskMap && viewModel.rootNode != nil && !viewModel.isScanningDisk
+        return SidebarRow(
+            section: section,
+            accent: accent,
+            isBusy: isBusy,
+            badgeBytes: viewModel.sidebarBadgeBytes(for: section),
+            rescanHelp: "Rescan \((viewModel.scanTargetURL.path as NSString).abbreviatingWithTildeInPath)",
+            onRescan: canRescan ? { viewModel.rescanAll() } : nil
+        )
         .tag(section)
     }
 
@@ -476,5 +461,55 @@ private struct FullDiskAccessGuideSheet: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// One sidebar entry. Rows with `onRescan` show a rescan button in place of their badge on hover.
+private struct SidebarRow: View {
+    let section: SidebarSection
+    let accent: Color
+    let isBusy: Bool
+    let badgeBytes: UInt64
+    let rescanHelp: String
+    let onRescan: (() -> Void)?
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: section.systemImage)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 20)
+
+            Text(section.rawValue)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if isHovered, let onRescan {
+                Button(action: onRescan) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(rescanHelp)
+            } else if badgeBytes > 0 {
+                Text(ByteFormatting.string(from: badgeBytes))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 }

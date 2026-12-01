@@ -67,6 +67,39 @@ public enum FileCategory: String, CaseIterable, Codable, Sendable, Hashable {
     }
 }
 
+/// How much of a folder's whole subtree is downloaded, for cloud storage folders.
+public struct CloudTally: Equatable, Sendable {
+    /// Files whose contents are only in the cloud (`SF_DATALESS` placeholders).
+    public var cloudOnlyFiles: Int = 0
+    /// Files stored on this Mac, not counting Finder's own files such as `.DS_Store`.
+    public var downloadedFiles: Int = 0
+    /// The full size of the cloud-only files, as stored online.
+    public var cloudOnlyBytes: UInt64 = 0
+    /// Folders inside that the scan didn't walk into, whose contents are unknown.
+    public var unscannedFolders: Int = 0
+
+    public init(cloudOnlyFiles: Int = 0, downloadedFiles: Int = 0, cloudOnlyBytes: UInt64 = 0, unscannedFolders: Int = 0) {
+        self.cloudOnlyFiles = cloudOnlyFiles
+        self.downloadedFiles = downloadedFiles
+        self.cloudOnlyBytes = cloudOnlyBytes
+        self.unscannedFolders = unscannedFolders
+    }
+
+    mutating func add(_ other: CloudTally) {
+        cloudOnlyFiles += other.cloudOnlyFiles
+        downloadedFiles += other.downloadedFiles
+        cloudOnlyBytes &+= other.cloudOnlyBytes
+        unscannedFolders += other.unscannedFolders
+    }
+
+    mutating func subtract(_ other: CloudTally) {
+        cloudOnlyFiles = max(0, cloudOnlyFiles - other.cloudOnlyFiles)
+        downloadedFiles = max(0, downloadedFiles - other.downloadedFiles)
+        cloudOnlyBytes = cloudOnlyBytes > other.cloudOnlyBytes ? cloudOnlyBytes - other.cloudOnlyBytes : 0
+        unscannedFolders = max(0, unscannedFolders - other.unscannedFolders)
+    }
+}
+
 /// Memory-compact tree node representing a scanned file or directory.
 /// Stores only the single path component `name` and reconstructs the full URL via parent links.
 public final class FileNode: Identifiable, @unchecked Sendable {
@@ -83,6 +116,8 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     public let unscannedMount: MountKind?
     public weak var parent: FileNode?
     public var children: [FileNode]
+    /// Totals for the whole subtree of a directory, kept by `finalizeTree()` and the edits below.
+    private var subtreeCloudTally = CloudTally()
 
     /// Set only on the root node of a scan tree.
     private let rootBaseURL: URL?
@@ -140,6 +175,31 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         return built
     }
 
+    /// Finder's own bookkeeping files, which it leaves in folders it has shown. They don't make a
+    /// folder "downloaded".
+    public static func isFinderMetadata(name: String) -> Bool {
+        name == ".DS_Store" || name == ".localized" || name == "Icon\r" || name.hasPrefix("._")
+    }
+
+    /// Cloud-only and downloaded file counts for this node's whole subtree (or for this file).
+    public var cloudTally: CloudTally {
+        if isDirectory {
+            return unscannedMount != nil ? CloudTally(unscannedFolders: 1) : subtreeCloudTally
+        }
+        if isCloudPlaceholder {
+            return CloudTally(cloudOnlyFiles: 1, cloudOnlyBytes: logicalSize)
+        }
+        return Self.isFinderMetadata(name: name) ? CloudTally() : CloudTally(downloadedFiles: 1)
+    }
+
+    /// A folder with cloud-only files in it and nothing downloaded anywhere inside (Finder's own files
+    /// aside). Worked out from the scan; the folder itself has no such status.
+    public var isEntirelyCloudOnly: Bool {
+        guard isDirectory else { return false }
+        let tally = cloudTally
+        return tally.cloudOnlyFiles > 0 && tally.downloadedFiles == 0 && tally.unscannedFolders == 0
+    }
+
     /// Ancestor chain from root down to `self` (inclusive) for breadcrumb navigation.
     public var breadcrumbChain: [FileNode] {
         var chain: [FileNode] = []
@@ -168,6 +228,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         var totalPhys: UInt64 = 0
         var totalLog: UInt64 = 0
         var totalFiles = 0
+        var tally = CloudTally()
         for child in children {
             if child.isDirectory {
                 child.finalizeTree()
@@ -175,7 +236,9 @@ public final class FileNode: Identifiable, @unchecked Sendable {
             totalPhys &+= child.physicalSize
             totalLog &+= child.logicalSize
             totalFiles += child.isDirectory ? child.fileCount : 1
+            tally.add(child.cloudTally)
         }
+        self.subtreeCloudTally = tally
         children.sort { lhs, rhs in
             if lhs.physicalSize != rhs.physicalSize {
                 return lhs.physicalSize > rhs.physicalSize
@@ -200,7 +263,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
             let deltaPhys = removed.physicalSize
             let deltaLog = removed.logicalSize
             let deltaFiles = removed.isDirectory ? removed.fileCount : 1
-            propagateSubtraction(physical: deltaPhys, logical: deltaLog, files: deltaFiles)
+            propagateSubtraction(physical: deltaPhys, logical: deltaLog, files: deltaFiles, tally: removed.cloudTally)
             return true
         }
         for child in children where child.isDirectory {
@@ -214,9 +277,10 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         return false
     }
 
-    private func propagateSubtraction(physical: UInt64, logical: UInt64, files: Int) {
+    private func propagateSubtraction(physical: UInt64, logical: UInt64, files: Int, tally: CloudTally) {
         var cursor: FileNode? = self
         while let node = cursor {
+            node.subtreeCloudTally.subtract(tally)
             node.physicalSize = node.physicalSize > physical ? node.physicalSize - physical : 0
             node.logicalSize = node.logicalSize > logical ? node.logicalSize - logical : 0
             node.fileCount = max(0, node.fileCount - files)
@@ -234,8 +298,12 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         children[index] = new
         let oldFiles = old.isDirectory ? old.fileCount : 1
         let newFiles = new.isDirectory ? new.fileCount : 1
+        let oldTally = old.cloudTally
+        let newTally = new.cloudTally
         var cursor: FileNode? = self
         while let node = cursor {
+            node.subtreeCloudTally.subtract(oldTally)
+            node.subtreeCloudTally.add(newTally)
             node.physicalSize = node.physicalSize &- old.physicalSize &+ new.physicalSize
             node.logicalSize = node.logicalSize &- old.logicalSize &+ new.logicalSize
             node.fileCount = max(0, node.fileCount - oldFiles + newFiles)

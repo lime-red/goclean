@@ -11,18 +11,18 @@ public struct ScanOptions: Sendable, Equatable {
     public var includeNetworkAndFUSEMounts: Bool
     /// Walk into other local volumes mounted inside the scanned tree (disk images, external drives).
     public var includeOtherLocalVolumes: Bool
-    /// Cloud storage folders (paths of `~/Library/CloudStorage/<provider>`) the user chose to include
-    /// in every scan, even while `includeNetworkAndFUSEMounts` is off.
-    public var includedCloudFolders: Set<String>
+    /// Cloud storage folders (`~/Library/CloudStorage/<provider>`) and mount points the user chose to
+    /// include in every scan, even while the settings above are off.
+    public var includedLocations: Set<String>
 
     public init(
         includeNetworkAndFUSEMounts: Bool = false,
         includeOtherLocalVolumes: Bool = false,
-        includedCloudFolders: Set<String> = []
+        includedLocations: Set<String> = []
     ) {
         self.includeNetworkAndFUSEMounts = includeNetworkAndFUSEMounts
         self.includeOtherLocalVolumes = includeOtherLocalVolumes
-        self.includedCloudFolders = includedCloudFolders
+        self.includedLocations = includedLocations
     }
 
     public static let `default` = ScanOptions()
@@ -64,6 +64,35 @@ public struct SkippedMount: Sendable, Hashable, Identifiable {
     }
 }
 
+/// A mounted filesystem inside a scanned folder: a network share, FUSE mount or other volume.
+public struct MountLocation: Sendable, Hashable, Identifiable {
+    public let path: String
+    public let kind: MountKind
+    public let fsType: String
+    public let source: String
+
+    public init(path: String, kind: MountKind, fsType: String, source: String) {
+        self.path = path
+        self.kind = kind
+        self.fsType = fsType
+        self.source = source
+    }
+
+    public var id: String { path }
+    public var name: String { (path as NSString).lastPathComponent }
+
+    /// Where it comes from, as Finder would say it: `nas1:/LightroomBackups`, or `server/share` for an
+    /// SMB URL with the user name and percent-escapes removed.
+    public var sourceDescription: String {
+        var text = source
+        if text.hasPrefix("//") {
+            text.removeFirst(2)
+            if let at = text.firstIndex(of: "@") { text = String(text[text.index(after: at)...]) }
+        }
+        return text.removingPercentEncoding ?? text
+    }
+}
+
 /// A File Provider folder under `~/Library/CloudStorage`, named `<Provider>` or `<Provider>-<account>`.
 public struct CloudStorageFolder: Sendable, Hashable, Identifiable {
     public let path: String
@@ -96,17 +125,25 @@ public struct MountInfo: Sendable, Equatable {
     public let mountPath: String
     public let fsType: String
     public let isLocal: Bool
+    /// What is mounted, e.g. `nas1:/LightroomBackups` or `//user@server/share`.
+    public let source: String
+    /// False for mounts Finder hides (`nobrowse`), such as system volumes and automount triggers.
+    public let isBrowsable: Bool
 
-    public init(mountPath: String, fsType: String, isLocal: Bool) {
+    public init(mountPath: String, fsType: String, isLocal: Bool, source: String = "", isBrowsable: Bool = true) {
         self.mountPath = mountPath
         self.fsType = fsType
         self.isLocal = isLocal
+        self.source = source
+        self.isBrowsable = isBrowsable
     }
 
     init(statfs s: statfs) {
         self.mountPath = Self.string(fromCTuple: s.f_mntonname)
         self.fsType = Self.string(fromCTuple: s.f_fstypename)
         self.isLocal = (s.f_flags & UInt32(MNT_LOCAL)) != 0
+        self.source = Self.string(fromCTuple: s.f_mntfromname)
+        self.isBrowsable = (s.f_flags & UInt32(MNT_DONTBROWSE)) == 0
     }
 
     /// `statfs(2)` of an arbitrary path, describing the filesystem that contains it.
@@ -143,6 +180,24 @@ public struct MountTable: Sendable {
             }
         }
         self.byPath = index
+    }
+
+    /// Mounts Finder would show (not `nobrowse`, not automount triggers) whose mount point is inside
+    /// `folder`, as the paths a scan of `folder` walks. Sorted by name.
+    public func browsableMounts(inside folder: String) -> [MountLocation] {
+        let prefix = folder == "/" ? "/" : folder + "/"
+        var seen = Set<String>()
+        var found: [MountLocation] = []
+        // `byPath` holds the last mount made on each path, so an NFS share stacked on its autofs
+        // trigger shows up as NFS.
+        for (path, mount) in byPath
+        where path != folder && path.hasPrefix(prefix) && !path.hasPrefix(Self.dataVolumePrefix + "/") {
+            guard mount.isBrowsable, mount.fsType != "autofs", mount.fsType != "devfs",
+                  !path.split(separator: "/").contains(where: { $0.hasPrefix(".") }),
+                  seen.insert(path).inserted else { continue }
+            found.append(MountLocation(path: path, kind: MountBoundary.kind(of: mount), fsType: mount.fsType, source: mount.source))
+        }
+        return found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     /// Reads the current mount table without blocking on unresponsive network mounts (`MNT_NOWAIT`).
@@ -223,7 +278,7 @@ public struct MountBoundary: Sendable {
     /// crossed is skipped without touching it, so a hung network mount can't block the scan.
     public func decisionBeforeStat(path: String) -> Decision {
         guard let mount = table.mount(atPath: path) else { return .descend }
-        return decision(for: mount)
+        return decision(for: mount, path: path)
     }
 
     /// Decision for a directory whose device is known. Catches mounts missing from the table,
@@ -237,12 +292,12 @@ public struct MountBoundary: Sendable {
         if isSameFilesystem(device, parentDevice) {
             if Self.isCloudStorageFolder(path: path),
                !allowsCrossing(into: .cloudStorage),
-               !options.includedCloudFolders.contains(path) {
+               !options.includedLocations.contains(path) {
                 return .skip(.cloudStorage, fsType: nil)
             }
             return .descend
         }
-        return decision(for: table.mount(atPath: path) ?? mountInfo())
+        return decision(for: table.mount(atPath: path) ?? mountInfo(), path: path)
     }
 
     /// A File Provider domain folder: a direct child of some user's `Library/CloudStorage`.
@@ -274,8 +329,11 @@ public struct MountBoundary: Sendable {
         lhs == rhs || (rootDevices.contains(lhs) && rootDevices.contains(rhs))
     }
 
-    private func decision(for mount: MountInfo?) -> Decision {
+    private func decision(for mount: MountInfo?, path: String) -> Decision {
         let kind = Self.kind(of: mount)
-        return allowsCrossing(into: kind) ? .descend : .skip(kind, fsType: mount?.fsType)
+        if allowsCrossing(into: kind) || options.includedLocations.contains(path) {
+            return .descend
+        }
+        return .skip(kind, fsType: mount?.fsType)
     }
 }

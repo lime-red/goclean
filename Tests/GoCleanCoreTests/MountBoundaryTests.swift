@@ -48,6 +48,33 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertEqual(volumes.decisionBeforeStat(path: image.mountPath), .descend)
     }
 
+    func testIncludedLocationIsCrossedWithoutTheGlobalSetting() {
+        let b = boundary(ScanOptions(includedLocations: [nfs.mountPath]))
+        XCTAssertEqual(b.decisionBeforeStat(path: nfs.mountPath), .descend)
+        XCTAssertEqual(b.decisionBeforeStat(path: smb.mountPath), .skip(.network, fsType: "smbfs"))
+        XCTAssertEqual(b.decisionAfterStat(path: nfs.mountPath, device: 9, parentDevice: 1), .descend)
+    }
+
+    func testBrowsableMountsInsideAFolder() {
+        let table = MountTable(mounts: [
+            MountInfo(mountPath: "/Users/me/Pictures/nas", fsType: "autofs", isLocal: true, source: "map -static", isBrowsable: false),
+            MountInfo(mountPath: "/Users/me/Pictures/nas", fsType: "nfs", isLocal: false, source: "nas1:/Photos"),
+            MountInfo(mountPath: "/Users/me/share", fsType: "smbfs", isLocal: false, source: "//me@server.local/Media%20Files"),
+            MountInfo(mountPath: "/Users/me/.hidden/x", fsType: "nfs", isLocal: false, source: "a:/b"),
+            MountInfo(mountPath: "/Volumes/.timemachine/tm", fsType: "smbfs", isLocal: false, source: "//tm", isBrowsable: false),
+            MountInfo(mountPath: "/Volumes/External", fsType: "apfs", isLocal: true, source: "/dev/disk5s1"),
+            MountInfo(mountPath: "/", fsType: "apfs", isLocal: true, source: "/dev/disk3s1s1"),
+        ])
+
+        let home = table.browsableMounts(inside: "/Users/me")
+        XCTAssertEqual(home.map(\.name), ["nas", "share"])
+        XCTAssertEqual(home.map(\.kind), [.network, .network])
+        XCTAssertEqual(home.map(\.sourceDescription), ["nas1:/Photos", "server.local/Media Files"])
+
+        XCTAssertEqual(table.browsableMounts(inside: "/").map(\.path),
+                       ["/Volumes/External", "/Users/me/Pictures/nas", "/Users/me/share"])
+    }
+
     func testDeviceChangeIsABoundary() {
         let b = boundary()
         // Same device as the parent: an ordinary folder.
@@ -137,7 +164,7 @@ final class MountBoundaryTests: XCTestCase {
         let s3 = "/Users/me/Library/CloudStorage/S3-S3"
         let dropbox = "/Users/me/Library/CloudStorage/Dropbox"
         let b = MountBoundary(table: MountTable(mounts: []), rootDevices: [1],
-                              options: ScanOptions(includedCloudFolders: [dropbox]))
+                              options: ScanOptions(includedLocations: [dropbox]))
         XCTAssertEqual(b.decisionAfterStat(path: dropbox, device: 1, parentDevice: 1), .descend)
         XCTAssertEqual(b.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .skip(.cloudStorage, fsType: nil))
     }
@@ -177,5 +204,50 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertEqual(scanned.breadcrumbChain.map(\.name), ["me", "Library", "CloudStorage", "Dropbox"])
         XCTAssertTrue(root.descendant(atPath: "/Users/me/Library/CloudStorage/Dropbox/big.bin") === file)
         XCTAssertEqual(file.url.path, "/Users/me/Library/CloudStorage/Dropbox/big.bin")
+    }
+
+    func testCloudOnlyFoldersAreWorkedOutFromTheWholeSubtree() {
+        let root = FileNode(name: "Drive", isDirectory: true, rootBaseURL: URL(fileURLWithPath: "/d"))
+        let allCloud = FileNode(name: "Trips", isDirectory: true, parent: root)
+        let nested = FileNode(name: "2009", isDirectory: true, parent: allCloud)
+        nested.children = [
+            FileNode(name: "a.jpg", isDirectory: false, logicalSize: 300, isCloudPlaceholder: true, parent: nested),
+            FileNode(name: ".DS_Store", isDirectory: false, physicalSize: 4096, logicalSize: 6148, parent: nested),
+        ]
+        allCloud.children = [nested]
+
+        let mixed = FileNode(name: "Tax", isDirectory: true, parent: root)
+        let deep = FileNode(name: "old", isDirectory: true, parent: mixed)
+        let local = FileNode(name: "kept.pdf", isDirectory: false, physicalSize: 100, logicalSize: 100, parent: deep)
+        deep.children = [local]
+        mixed.children = [
+            FileNode(name: "b.pdf", isDirectory: false, logicalSize: 50, isCloudPlaceholder: true, parent: mixed),
+            deep,
+        ]
+
+        let empty = FileNode(name: "Empty", isDirectory: true, parent: root)
+        let withUnscanned = FileNode(name: "Shared", isDirectory: true, parent: root)
+        withUnscanned.children = [
+            FileNode(name: "c.mov", isDirectory: false, logicalSize: 70, isCloudPlaceholder: true, parent: withUnscanned),
+            FileNode(name: "mnt", isDirectory: true, unscannedMount: .network, parent: withUnscanned),
+        ]
+        root.children = [allCloud, mixed, empty, withUnscanned]
+        root.finalizeTree()
+
+        XCTAssertTrue(allCloud.isEntirelyCloudOnly, "a .DS_Store doesn't count as downloaded")
+        XCTAssertTrue(nested.isEntirelyCloudOnly)
+        XCTAssertFalse(mixed.isEntirelyCloudOnly, "a downloaded file two levels down")
+        XCTAssertFalse(empty.isEntirelyCloudOnly)
+        XCTAssertFalse(withUnscanned.isEntirelyCloudOnly, "unknown contents")
+        XCTAssertFalse(root.isEntirelyCloudOnly)
+        XCTAssertEqual(mixed.cloudTally, CloudTally(cloudOnlyFiles: 1, downloadedFiles: 1, cloudOnlyBytes: 50))
+        XCTAssertEqual(root.cloudTally.cloudOnlyFiles, 3)
+        XCTAssertEqual(root.cloudTally.cloudOnlyBytes, 420)
+
+        // Deleting the only downloaded file makes its folders cloud only.
+        XCTAssertTrue(root.removeNode(at: URL(fileURLWithPath: "/d/Tax/old/kept.pdf")))
+        XCTAssertEqual(mixed.cloudTally.downloadedFiles, 0)
+        XCTAssertTrue(mixed.isEntirelyCloudOnly, "only b.pdf is left, and it is cloud only")
+        XCTAssertFalse(deep.isEntirelyCloudOnly, "old is empty now")
     }
 }

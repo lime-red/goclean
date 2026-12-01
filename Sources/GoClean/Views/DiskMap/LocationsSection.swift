@@ -1,15 +1,58 @@
 import GoCleanCore
 import SwiftUI
 
-/// The cloud storage providers found in the scanned folder, listed at the top of the scan root's
-/// file list the way Finder lists them under Locations. Each can be scanned now and remembered for
-/// future scans.
-struct CloudStorageSection: View {
+/// A cloud storage folder or mount point listed at the top of the scan root's file list.
+struct ScanLocationItem: Identifiable {
+    let path: String
+    let title: String
+    let subtitle: String?
+    let systemImage: String
+    let kind: MountKind
+
+    var id: String { path }
+    var folderName: String { (path as NSString).lastPathComponent }
+
+    init(cloudFolder folder: CloudStorageFolder) {
+        path = folder.path
+        title = folder.providerName
+        subtitle = folder.accountName
+        systemImage = "cloud"
+        kind = .cloudStorage
+    }
+
+    init(mount: MountLocation) {
+        path = mount.path
+        title = mount.name
+        let source = mount.sourceDescription
+        subtitle = source.isEmpty ? mount.fsType : "\(source) (\(mount.fsType))"
+        switch mount.kind {
+        case .network: systemImage = "network"
+        case .fuse, .cloudStorage: systemImage = "cloud"
+        case .localVolume: systemImage = "externaldrive"
+        }
+        kind = mount.kind
+    }
+}
+
+/// Locations found inside the scanned folder, listed at the top of the scan root's file list the way
+/// Finder lists them under Locations: cloud storage providers, or network shares and other volumes.
+/// Each can be scanned now and remembered for future scans.
+struct LocationsSection: View {
     @Bindable var viewModel: AppViewModel
-    @AppStorage("GoClean.cloudSectionExpanded") private var isExpanded = true
+    let title: String
+    let systemImage: String
+    let items: [ScanLocationItem]
+    @AppStorage private var isExpanded: Bool
+
+    init(viewModel: AppViewModel, title: String, systemImage: String, expandedKey: String, items: [ScanLocationItem]) {
+        self.viewModel = viewModel
+        self.title = title
+        self.systemImage = systemImage
+        self.items = items
+        _isExpanded = AppStorage(wrappedValue: true, expandedKey)
+    }
 
     var body: some View {
-        let folders = viewModel.cloudFolders
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
@@ -20,11 +63,11 @@ struct CloudStorageSection: View {
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .foregroundStyle(.secondary)
                         .frame(width: 12)
-                    Image(systemName: "cloud")
+                    Image(systemName: systemImage)
                         .foregroundStyle(GoCleanTheme.accentSky)
-                    Text("Cloud Storage")
+                    Text(title)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(folders.count)")
+                    Text("\(items.count)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
@@ -43,8 +86,8 @@ struct CloudStorageSection: View {
             .padding(.vertical, 6)
 
             if isExpanded {
-                ForEach(folders) { folder in
-                    CloudStorageRow(viewModel: viewModel, folder: folder)
+                ForEach(items) { item in
+                    LocationRow(viewModel: viewModel, item: item)
                 }
             }
         }
@@ -56,29 +99,31 @@ struct CloudStorageSection: View {
     }
 }
 
-private struct CloudStorageRow: View {
+private struct LocationRow: View {
     @Bindable var viewModel: AppViewModel
-    let folder: CloudStorageFolder
+    let item: ScanLocationItem
     @State private var isHovered = false
 
     var body: some View {
-        let node = viewModel.node(for: folder)
-        let isScanning = viewModel.scanningMountPath == folder.path
+        let node = viewModel.node(forPath: item.path)
+        let isScanning = viewModel.scanningMountPath == item.path
         let isScanned = node != nil && node?.unscannedMount == nil
-        let includedByAll = viewModel.includeNetworkMounts
+        let includedBySettings = viewModel.isIncludedBySettings(item.kind)
+        // Another scan is running: switching this on would have to wait for it.
+        let otherScanRunning = viewModel.isScanningDisk && !isScanning
 
         HStack(spacing: 10) {
-            Image(systemName: "cloud")
+            Image(systemName: item.systemImage)
                 .font(.system(size: 14))
                 .foregroundStyle(GoCleanTheme.accentSky)
                 .frame(width: 20)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(folder.providerName)
+                Text(item.title)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
-                if let account = folder.accountName {
-                    Text(account)
+                if let subtitle = item.subtitle {
+                    Text(subtitle)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -109,16 +154,14 @@ private struct CloudStorageRow: View {
             .fixedSize()
 
             Toggle("Include in scans", isOn: Binding(
-                get: { includedByAll || viewModel.includedCloudFolders.contains(folder.path) },
-                set: { viewModel.setCloudFolder(folder, included: $0) }
+                get: { includedBySettings || viewModel.includedLocations.contains(item.path) },
+                set: { viewModel.setLocation(path: item.path, included: $0) }
             ))
             .toggleStyle(.switch)
             .controlSize(.mini)
             .labelsHidden()
-            .disabled(includedByAll || viewModel.isScanningDisk)
-            .help(includedByAll
-                  ? "All cloud storage is included (Settings ▸ Include network & cloud mounts)"
-                  : "Include \(folder.providerName) in every scan. Turning this on scans it now.")
+            .disabled(includedBySettings || otherScanRunning)
+            .help(toggleHelp(includedBySettings: includedBySettings, isScanning: isScanning))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -132,6 +175,16 @@ private struct CloudStorageRow: View {
             guard let node else { return }
             viewModel.zoomTo(node: node)
         }
-        .help(isScanned ? "Open \(folder.folderName)" : "Scan \(folder.folderName) into these results")
+        .help(isScanned ? "Open \(item.folderName)" : "Scan \(item.folderName) into these results")
+    }
+
+    private func toggleHelp(includedBySettings: Bool, isScanning: Bool) -> String {
+        if includedBySettings {
+            return "Included by Settings ▸ Include network & cloud mounts"
+        }
+        if isScanning {
+            return "Turn off to stop scanning \(item.title) and leave it out of future scans"
+        }
+        return "Include \(item.title) in every scan. Turning this on scans it now."
     }
 }
