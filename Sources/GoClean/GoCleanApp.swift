@@ -1,3 +1,4 @@
+import GoCleanCore
 import AppKit
 import SwiftUI
 
@@ -46,7 +47,7 @@ struct GoCleanApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
-                Button("Scan Macintosh HD") {
+                Button("Scan \(ConcurrentScanEngine.startupDiskName)") {
                     viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])

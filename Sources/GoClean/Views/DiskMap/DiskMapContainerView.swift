@@ -48,7 +48,7 @@ public struct DiskMapContainerView: View {
                 EmptyBucketStateView(
                     systemImage: "circle.hexagongrid.circle.fill",
                     title: "Ready to Map Your Storage",
-                    description: "Launch a high-speed APFS-aware scan of your Home folder, Macintosh HD, or any folder to explore disk usage in the Luminous Orbital Map.",
+                    description: "Launch a high-speed APFS-aware scan of your Home folder, \(ConcurrentScanEngine.startupDiskName), or any folder to explore disk usage in the Luminous Orbital Map.",
                     actionTitle: "Scan Home Folder",
                     accentColor: GoCleanTheme.accentIndigo,
                     isLoading: viewModel.isScanningDisk

@@ -68,7 +68,7 @@ public struct MainSplitView: View {
                         Button("Scan Home Folder (~)") {
                             viewModel.startDiskScan(url: FileManager.default.homeDirectoryForCurrentUser)
                         }
-                        Button("Full Disk Scan (Macintosh HD)") {
+                        Button("Full Disk Scan (\(ConcurrentScanEngine.startupDiskName))") {
                             viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
                         }
                         Divider()

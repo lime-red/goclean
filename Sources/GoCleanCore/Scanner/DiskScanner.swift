@@ -64,6 +64,12 @@ public final class ConcurrentScanEngine: Sendable {
 
     public init() {}
 
+    /// The startup disk's name as Finder shows it, e.g. "Macintosh HD" unless the user renamed it.
+    public static let startupDiskName: String = {
+        let values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeNameKey])
+        return values?.volumeLocalizedName ?? values?.volumeName ?? "Macintosh HD"
+    }()
+
     /// Enumerates mounted local and external volumes with APFS capacity telemetry.
     public static func mountedVolumes() -> [VolumeInfo] {
         let keys: [URLResourceKey] = [
@@ -94,7 +100,7 @@ public final class ConcurrentScanEngine: Sendable {
             let importantAvailable = UInt64(max(0, values.volumeAvailableCapacityForImportantUsage ?? Int64(available)))
             let isRoot = values.volumeIsRootFileSystem ?? (url.path == "/")
             let isRemovable = values.volumeIsRemovable ?? false
-            let name = values.volumeName ?? (isRoot ? "Macintosh HD" : url.lastPathComponent)
+            let name = values.volumeName ?? (isRoot ? startupDiskName : url.lastPathComponent)
 
             volumes.append(VolumeInfo(
                 id: url.standardizedFileURL.path,
@@ -206,7 +212,7 @@ public final class ConcurrentScanEngine: Sendable {
                     ? rootStat.st_dev
                     : (boundary.rootDevices.first ?? 0)
 
-                let rootName = isSystemRoot ? "Macintosh HD" : standardized.lastPathComponent
+                let rootName = isSystemRoot ? Self.startupDiskName : standardized.lastPathComponent
                 let rootNode = FileNode(
                     name: rootName,
                     isDirectory: true,
