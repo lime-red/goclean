@@ -111,7 +111,10 @@ public final class ConcurrentScanEngine: Sendable {
             let total = UInt64(max(0, values.volumeTotalCapacity ?? 0))
             guard total > 0 else { continue }
             let available = UInt64(max(0, values.volumeAvailableCapacity ?? 0))
-            let importantAvailable = UInt64(max(0, values.volumeAvailableCapacityForImportantUsage ?? Int64(available)))
+            let importantAvailable = Self.freeSpace(
+                available: available,
+                important: values.volumeAvailableCapacityForImportantUsage
+            )
             let isRoot = values.volumeIsRootFileSystem ?? (url.path == "/")
             let isRemovable = values.volumeIsRemovable ?? false
             let name = values.volumeLocalizedName ?? values.volumeName ?? (isRoot ? startupDiskName : url.lastPathComponent)
@@ -134,6 +137,14 @@ public final class ConcurrentScanEngine: Sendable {
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    /// Free space to show for a volume. "Available for important usage" counts purgeable space on
+    /// APFS, but exFAT, FAT and other non-APFS volumes report it as 0, so their plain free space
+    /// is used instead.
+    public static func freeSpace(available: UInt64, important: Int64?) -> UInt64 {
+        if let important, important > 0 { return UInt64(important) }
+        return available
     }
 
     /// Fast synchronous physical size calculation for a single file or directory (used by analyzers & app discovery).

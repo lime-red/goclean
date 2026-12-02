@@ -240,6 +240,15 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertEqual(final?.skippedMounts.count, 0)
     }
 
+    func testFreeSpaceFallsBackWhenImportantUsageIsZero() {
+        // APFS: important usage includes purgeable space.
+        XCTAssertEqual(ConcurrentScanEngine.freeSpace(available: 84, important: 137), 137)
+        // exFAT SD card: important usage reported as 0 with 254.8 GB free.
+        XCTAssertEqual(ConcurrentScanEngine.freeSpace(available: 254_828_871_680, important: 0), 254_828_871_680)
+        XCTAssertEqual(ConcurrentScanEngine.freeSpace(available: 500, important: nil), 500)
+        XCTAssertEqual(ConcurrentScanEngine.freeSpace(available: 0, important: 0), 0)
+    }
+
     func testCloudStorageFolderStatusFromItsMarker() {
         let installed: Set<String> = ["com.getdropbox.dropbox.fileprovider", "dk.andersborum.s3.finder"]
         XCTAssertEqual(
