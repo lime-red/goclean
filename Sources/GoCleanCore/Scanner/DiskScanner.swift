@@ -186,6 +186,7 @@ public final class ConcurrentScanEngine: Sendable {
     public func scan(
         url targetURL: URL,
         options: ScanOptions = .default,
+        selection: LocationSelection? = nil,
         maxConcurrency: Int = max(4, ProcessInfo.processInfo.activeProcessorCount)
     ) -> AsyncThrowingStream<ScanProgress, Error> {
         let standardized = targetURL.standardizedFileURL
@@ -197,7 +198,8 @@ public final class ConcurrentScanEngine: Sendable {
                 let boundary = MountBoundary.forScan(
                     rootPath: standardized.path,
                     isSystemRoot: isSystemRoot,
-                    options: options
+                    options: options,
+                    selection: selection
                 )
                 var rootStat = stat()
                 let rootDevice: dev_t = stat(standardized.path, &rootStat) == 0
@@ -261,11 +263,15 @@ public final class ConcurrentScanEngine: Sendable {
                         )
                         directChildNodes.append(dirNode)
                         topLevelIndexByID[dirNode.id] = initialWork.count
+                        if let crossing = entry.crossing {
+                            state.recordCrossing(crossing, node: dirNode)
+                        }
                         initialWork.append(DirectoryWorkQueue.Item(
                             path: entry.fullPath,
                             node: dirNode,
                             device: entry.stat.st_dev,
-                            topLevelIndex: initialWork.count
+                            topLevelIndex: initialWork.count,
+                            location: entry.crossing
                         ))
                     } else if entry.isRegularFile {
                         let isDataless = (entry.stat.st_flags & Self.sfDatalessFlag) != 0
@@ -380,6 +386,7 @@ public final class ConcurrentScanEngine: Sendable {
                 }
 
                 progressTask.cancel()
+                Self.dropLocationsSwitchedOff(state: state, boundary: boundary)
                 rootNode.finalizeTree()
                 let finalSnap = state.snapshot()
 
@@ -414,12 +421,22 @@ public final class ConcurrentScanEngine: Sendable {
         /// False when the entry was skipped as a known mount point without being stat'ed.
         let hasStat: Bool
         let unscannedMount: SkippedMount?
+        /// Set when this folder is a cloud storage folder or mount point the scan goes into.
+        var crossing: Crossing? = nil
+    }
+
+    /// A cloud storage folder or mount point the scan went into, because the settings or the
+    /// location's own switch include it.
+    struct Crossing: Sendable {
+        let path: String
+        let kind: MountKind
+        let fsType: String?
     }
 
     private enum EntryInspection {
         case ignore
         case unscannedMount(SkippedMount, stat: stat?)
-        case directory(stat)
+        case directory(stat, crossing: Crossing?)
         case regularFile(stat)
     }
 
@@ -439,6 +456,15 @@ public final class ConcurrentScanEngine: Sendable {
         private let counterLock = OSAllocatedUnfairLock(initialState: Counters())
         private let inodeLock = OSAllocatedUnfairLock(initialState: Set<InodeKey>())
         private let mountLock = OSAllocatedUnfairLock(initialState: [SkippedMount]())
+        private let crossingLock = OSAllocatedUnfairLock(initialState: [(Crossing, FileNode)]())
+
+        func recordCrossing(_ crossing: Crossing, node: FileNode) {
+            crossingLock.withLock { $0.append((crossing, node)) }
+        }
+
+        func crossings() -> [(Crossing, FileNode)] {
+            crossingLock.withLock { $0 }
+        }
 
         func recordSkippedMount(_ mount: SkippedMount) {
             mountLock.withLock { $0.append(mount) }
@@ -539,12 +565,46 @@ public final class ConcurrentScanEngine: Sendable {
             if case let .skip(kind, fsType) = decision {
                 return .unscannedMount(SkippedMount(path: fullPath, kind: kind, fsType: fsType), stat: st)
             }
-            return .directory(st)
+            return .directory(st, crossing: crossing(
+                path: fullPath, device: st.st_dev, parentDevice: parentDevice, boundary: boundary
+            ))
         case S_IFREG:
             return .regularFile(st)
         default:
             // Symbolic links (loops, double-counting), devices, sockets and FIFOs are skipped.
             return .ignore
+        }
+    }
+
+    /// The location a folder the scan descends into starts, if it is a cloud storage folder or
+    /// another filesystem's mount point.
+    private static func crossing(path: String, device: dev_t, parentDevice: dev_t, boundary: MountBoundary) -> Crossing? {
+        if MountBoundary.isCloudStorageFolder(path: path) {
+            return Crossing(path: path, kind: .cloudStorage, fsType: nil)
+        }
+        guard !boundary.isSameFilesystem(device, parentDevice) else { return nil }
+        let mount = boundary.table.mount(atPath: path) ?? MountInfo.containing(path: path)
+        return Crossing(path: path, kind: MountBoundary.kind(of: mount), fsType: mount?.fsType)
+    }
+
+    /// Swaps each location switched off while the scan ran for a not-scanned placeholder, the way
+    /// the scan would have left it had it been off from the start.
+    private static func dropLocationsSwitchedOff(state: ScanSharedState, boundary: MountBoundary) {
+        var dropped: [String] = []
+        for (crossing, node) in state.crossings().sorted(by: { $0.0.path.count < $1.0.path.count }) {
+            guard !boundary.crosses(into: crossing.kind, path: crossing.path),
+                  !dropped.contains(where: { crossing.path.hasPrefix($0 + "/") }),
+                  let parent = node.parent,
+                  let index = parent.children.firstIndex(where: { $0 === node }) else { continue }
+            parent.children[index] = FileNode(
+                name: node.name,
+                isDirectory: true,
+                modificationDate: node.modificationDate,
+                unscannedMount: crossing.kind,
+                parent: parent
+            )
+            dropped.append(crossing.path)
+            state.recordSkippedMount(SkippedMount(path: crossing.path, kind: crossing.kind, fsType: crossing.fsType))
         }
     }
 
@@ -588,11 +648,11 @@ public final class ConcurrentScanEngine: Sendable {
                     isDirectory: true, isRegularFile: false,
                     hasStat: st != nil, unscannedMount: mount
                 ))
-            case let .directory(st):
+            case let .directory(st, crossing):
                 entries.append(DirectoryEntry(
                     name: name, fullPath: fullPath, stat: st,
                     isDirectory: true, isRegularFile: false,
-                    hasStat: true, unscannedMount: nil
+                    hasStat: true, unscannedMount: nil, crossing: crossing
                 ))
             case let .regularFile(st):
                 entries.append(DirectoryEntry(
@@ -618,6 +678,12 @@ public final class ConcurrentScanEngine: Sendable {
         var lastPath = ""
 
         while let item = queue.pop() {
+            // A location switched off mid-scan isn't read any further; the scan drops it at the end.
+            if let location = item.location, !boundary.crosses(into: location.kind, path: location.path) {
+                state.finishDirectory(topLevelIndex: item.topLevelIndex, bytes: 0, files: 0, newSubdirectories: 0)
+                queue.finishedOne()
+                continue
+            }
             let result = readDirectory(item, isSystemRoot: isSystemRoot, boundary: boundary, state: state)
             item.node.children = result.children
             // Queue the subfolders before marking this one finished, so the queue never looks empty
@@ -695,7 +761,7 @@ public final class ConcurrentScanEngine: Sendable {
                 ))
                 state.recordSkippedMount(mount)
 
-            case let .directory(st):
+            case let .directory(st, crossing):
                 let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                 let childDir = FileNode(
                     name: name,
@@ -703,12 +769,16 @@ public final class ConcurrentScanEngine: Sendable {
                     modificationDate: modDate,
                     parent: item.node
                 )
+                if let crossing {
+                    state.recordCrossing(crossing, node: childDir)
+                }
                 result.children.append(childDir)
                 result.subdirectories.append(DirectoryWorkQueue.Item(
                     path: childPath,
                     node: childDir,
                     device: st.st_dev,
-                    topLevelIndex: item.topLevelIndex
+                    topLevelIndex: item.topLevelIndex,
+                    location: crossing ?? item.location
                 ))
 
             case let .regularFile(st):
@@ -752,6 +822,8 @@ private final class DirectoryWorkQueue: @unchecked Sendable {
         let device: dev_t
         /// Index of the top-level folder this directory belongs to, for per-folder progress.
         let topLevelIndex: Int
+        /// The innermost cloud storage folder or mount point this directory is inside, if any.
+        var location: ConcurrentScanEngine.Crossing? = nil
     }
 
     private let condition = NSCondition()

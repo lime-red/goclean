@@ -16,23 +16,26 @@ public struct MainSplitView: View {
             sidebarContent
                 .navigationSplitViewColumnWidth(min: 234, ideal: 258, max: 300)
         } detail: {
-            ZStack(alignment: .bottom) {
-                detailBackdrop
-                    .ignoresSafeArea()
+            // The footer sits below the content rather than in a safe-area inset: AppKit-backed views
+            // such as HSplitView ignore the inset, which let lists scroll underneath the footer.
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottom) {
+                    detailBackdrop
+                        .ignoresSafeArea()
 
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.bottom, viewModel.stagedItems.isEmpty ? 0 : 78)
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.bottom, viewModel.stagedItems.isEmpty ? 0 : 78)
 
-                if !viewModel.stagedItems.isEmpty {
-                    CollectorDockView(viewModel: viewModel)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    if !viewModel.stagedItems.isEmpty {
+                        CollectorDockView(viewModel: viewModel)
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 14)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: viewModel.stagedItems.isEmpty)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+                .animation(.spring(response: 0.34, dampingFraction: 0.84), value: viewModel.stagedItems.isEmpty)
+
                 cautionFooterBanner
             }
         }

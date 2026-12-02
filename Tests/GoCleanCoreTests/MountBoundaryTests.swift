@@ -169,6 +169,49 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertEqual(b.decisionAfterStat(path: s3, device: 1, parentDevice: 1), .skip(.cloudStorage, fsType: nil))
     }
 
+    func testLocationSelectionCanChangeDuringAScan() {
+        let dropbox = "/Users/me/Library/CloudStorage/Dropbox"
+        let selection = LocationSelection([])
+        let b = MountBoundary(table: MountTable(mounts: [nfs]), rootDevices: [1],
+                              options: ScanOptions(includedLocations: [dropbox]), selection: selection)
+        // The live selection replaces the locations the scan started with.
+        XCTAssertEqual(b.decisionAfterStat(path: dropbox, device: 1, parentDevice: 1), .skip(.cloudStorage, fsType: nil))
+        selection.paths = [dropbox, nfs.mountPath]
+        XCTAssertEqual(b.decisionAfterStat(path: dropbox, device: 1, parentDevice: 1), .descend)
+        XCTAssertEqual(b.decisionBeforeStat(path: nfs.mountPath), .descend)
+        XCTAssertTrue(b.crosses(into: .network, path: nfs.mountPath))
+        selection.paths = []
+        XCTAssertFalse(b.crosses(into: .network, path: nfs.mountPath))
+    }
+
+    func testScanFollowsTheLiveLocationSelection() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GoCleanSelectionTests-\(UUID().uuidString)", isDirectory: true)
+        let cloud = dir.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        for name in ["Dropbox", "OneDrive"] {
+            try FileManager.default.createDirectory(at: cloud.appendingPathComponent("\(name)/sub"), withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 4096).write(to: cloud.appendingPathComponent("\(name)/sub/file.bin"))
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dropbox = cloud.appendingPathComponent("Dropbox").standardizedFileURL.path
+        let oneDrive = cloud.appendingPathComponent("OneDrive").standardizedFileURL.path
+
+        var final: ScanProgress?
+        let scan = ConcurrentScanEngine().scan(
+            url: dir,
+            options: ScanOptions(includedLocations: [oneDrive]),
+            selection: LocationSelection([dropbox])
+        )
+        for try await progress in scan where progress.isComplete {
+            final = progress
+        }
+        let root = try XCTUnwrap(try XCTUnwrap(final).rootNode)
+        XCTAssertEqual(root.fileCount, 1)
+        XCTAssertNil(root.descendant(atPath: dropbox)?.unscannedMount)
+        XCTAssertEqual(root.descendant(atPath: oneDrive)?.unscannedMount, .cloudStorage)
+        XCTAssertEqual(final?.skippedMounts.map(\.path), [oneDrive])
+    }
+
     func testCloudStorageFolderNames() {
         let google = CloudStorageFolder(path: "/Users/me/Library/CloudStorage/GoogleDrive-me@example.com")
         XCTAssertEqual(google.providerName, "Google Drive")

@@ -150,6 +150,11 @@ public final class AppViewModel {
     public var showScanClickHint: Bool = false
     @ObservationIgnored private var scanClickHintGeneration = 0
 
+    /// The running scan's included locations; switches flipped mid-scan update it.
+    @ObservationIgnored private var liveSelection: LocationSelection?
+    /// Locations switched on mid-scan that the scan had already passed, tried after it finishes.
+    @ObservationIgnored private var attemptedFollowUpScans: Set<String> = []
+
     private var diskScanTask: Task<Void, Never>?
     /// Bumped by every scan start and Stop, so a superseded scan's task leaves the state alone.
     @ObservationIgnored private var scanGeneration = 0
@@ -249,6 +254,7 @@ public final class AppViewModel {
         skippedMounts = []
         scanningMountPath = nil
         zoomHistory = []
+        attemptedFollowUpScans = []
         cloudFolders = Self.cloudFolders(inside: target)
         mountLocations = MountTable.current().browsableMounts(inside: target.path)
 
@@ -258,11 +264,13 @@ public final class AppViewModel {
 
         let engine = scanEngine
         let options = currentScanOptions
+        let selection = LocationSelection(includedLocations)
+        liveSelection = selection
         scanGeneration += 1
         let generation = scanGeneration
         diskScanTask = Task {
             do {
-                for try await progress in engine.scan(url: target, options: options) {
+                for try await progress in engine.scan(url: target, options: options, selection: selection) {
                     guard self.scanGeneration == generation else { return }
                     self.scanProgress = progress
                     self.skippedMounts = progress.skippedMounts
@@ -280,6 +288,7 @@ public final class AppViewModel {
                 guard self.scanGeneration == generation else { return }
                 self.isScanningDisk = false
                 self.refreshEnvironment()
+                self.scanLocationsSwitchedOnLate()
             } catch {
                 // A newer scan (or Stop) has taken over the scanning state; leave it alone.
                 guard self.scanGeneration == generation else { return }
@@ -297,6 +306,21 @@ public final class AppViewModel {
         diskScanTask = nil
         isScanningDisk = false
         scanningMountPath = nil
+        liveSelection = nil
+    }
+
+    /// After a scan, scans in any location switched on while it ran that it had already passed, one
+    /// at a time.
+    private func scanLocationsSwitchedOnLate() {
+        guard !isScanningDisk else { return }
+        let pending = skippedMounts.first { mount in
+            includedLocations.contains(mount.path)
+                && !attemptedFollowUpScans.contains(mount.path)
+                && node(forPath: mount.path)?.unscannedMount != nil
+        }
+        guard let pending, let node = node(forPath: pending.path) else { return }
+        attemptedFollowUpScans.insert(pending.path)
+        scanInPlace(node, opensResult: false)
     }
 
     /// The current user's cloud storage folders, when `target` contains them.
@@ -324,17 +348,23 @@ public final class AppViewModel {
 
     /// Includes or excludes a cloud storage folder or mount point in every future scan. Including one
     /// the current results haven't scanned scans it now, into those results. Excluding the one being
-    /// scanned stops that scan, as the Stop button would.
+    /// scanned stops that scan, as the Stop button would. During a scan the change applies to it:
+    /// a location it hasn't reached yet is scanned or left out, one switched off is dropped from its
+    /// results, and one switched on that it already passed is scanned straight after it.
     public func setLocation(path: String, included: Bool) {
         if included {
             includedLocations.insert(path)
+            attemptedFollowUpScans.remove(path)
+            liveSelection?.paths = includedLocations
             if !isScanningDisk, let node = node(forPath: path), node.unscannedMount != nil {
                 scanInPlace(node, opensResult: true)
             }
         } else {
             includedLocations.remove(path)
+            liveSelection?.paths = includedLocations
             if scanningMountPath == path {
                 cancelDiskScan()
+                scanLocationsSwitchedOnLate()
             }
         }
     }
@@ -376,6 +406,8 @@ public final class AppViewModel {
 
         let engine = scanEngine
         let options = currentScanOptions
+        let selection = LocationSelection(includedLocations)
+        liveSelection = selection
         scanGeneration += 1
         let generation = scanGeneration
         diskScanTask = Task {
@@ -384,11 +416,12 @@ public final class AppViewModel {
                 if self.scanGeneration == generation {
                     self.isScanningDisk = false
                     self.scanningMountPath = nil
+                    self.scanLocationsSwitchedOnLate()
                 }
             }
             do {
                 var finished: ScanProgress?
-                for try await progress in engine.scan(url: target, options: options) {
+                for try await progress in engine.scan(url: target, options: options, selection: selection) {
                     guard self.scanGeneration == generation else { return }
                     self.scanProgress = progress
                     if progress.isComplete {

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// Options controlling how far a disk scan reaches beyond the filesystem it starts on.
 ///
@@ -26,6 +27,25 @@ public struct ScanOptions: Sendable, Equatable {
     }
 
     public static let `default` = ScanOptions()
+}
+
+/// The included locations of a running scan, which can change while it runs. The scanner reads it
+/// each time it meets a location, and drops a location that was switched off before the scan ends.
+public final class LocationSelection: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<Set<String>>
+
+    public init(_ paths: Set<String>) {
+        lock = OSAllocatedUnfairLock(initialState: paths)
+    }
+
+    public var paths: Set<String> {
+        get { lock.withLock { $0 } }
+        set { lock.withLock { $0 = newValue } }
+    }
+
+    public func contains(_ path: String) -> Bool {
+        lock.withLock { $0.contains(path) }
+    }
 }
 
 /// Kind of filesystem found at a mount point inside a scan.
@@ -233,15 +253,23 @@ public struct MountBoundary: Sendable {
     /// data volumes, which are joined by firmlinks.
     public let rootDevices: Set<dev_t>
     public let options: ScanOptions
+    /// When set, replaces `options.includedLocations` with a selection that can change mid-scan.
+    public let selection: LocationSelection?
 
-    public init(table: MountTable, rootDevices: Set<dev_t>, options: ScanOptions) {
+    public init(table: MountTable, rootDevices: Set<dev_t>, options: ScanOptions, selection: LocationSelection? = nil) {
         self.table = table
         self.rootDevices = rootDevices
         self.options = options
+        self.selection = selection
     }
 
     /// Builds the boundary for a scan rooted at `rootPath`, reading the live mount table.
-    public static func forScan(rootPath: String, isSystemRoot: Bool, options: ScanOptions) -> MountBoundary {
+    public static func forScan(
+        rootPath: String,
+        isSystemRoot: Bool,
+        options: ScanOptions,
+        selection: LocationSelection? = nil
+    ) -> MountBoundary {
         var devices = Set<dev_t>()
         var st = stat()
         if stat(rootPath, &st) == 0 {
@@ -250,7 +278,7 @@ public struct MountBoundary: Sendable {
         if isSystemRoot, stat("/System/Volumes/Data", &st) == 0 {
             devices.insert(st.st_dev)
         }
-        return MountBoundary(table: MountTable.current(), rootDevices: devices, options: options)
+        return MountBoundary(table: MountTable.current(), rootDevices: devices, options: options, selection: selection)
     }
 
     /// Classifies a mounted filesystem. An unknown filesystem is treated as network, the slow case.
@@ -265,6 +293,16 @@ public struct MountBoundary: Sendable {
             return .network
         }
         return .localVolume
+    }
+
+    /// Whether the user chose to include this cloud storage folder or mount point, right now.
+    public func includesLocation(_ path: String) -> Bool {
+        selection?.contains(path) ?? options.includedLocations.contains(path)
+    }
+
+    /// Whether a location of this kind at `path` may be scanned, by the settings or its own switch.
+    public func crosses(into kind: MountKind, path: String) -> Bool {
+        allowsCrossing(into: kind) || includesLocation(path)
     }
 
     public func allowsCrossing(into kind: MountKind) -> Bool {
@@ -290,9 +328,7 @@ public struct MountBoundary: Sendable {
         mountInfo: () -> MountInfo? = { nil }
     ) -> Decision {
         if isSameFilesystem(device, parentDevice) {
-            if Self.isCloudStorageFolder(path: path),
-               !allowsCrossing(into: .cloudStorage),
-               !options.includedLocations.contains(path) {
+            if Self.isCloudStorageFolder(path: path), !crosses(into: .cloudStorage, path: path) {
                 return .skip(.cloudStorage, fsType: nil)
             }
             return .descend
@@ -331,7 +367,7 @@ public struct MountBoundary: Sendable {
 
     private func decision(for mount: MountInfo?, path: String) -> Decision {
         let kind = Self.kind(of: mount)
-        if allowsCrossing(into: kind) || options.includedLocations.contains(path) {
+        if crosses(into: kind, path: path) {
             return .descend
         }
         return .skip(kind, fsType: mount?.fsType)

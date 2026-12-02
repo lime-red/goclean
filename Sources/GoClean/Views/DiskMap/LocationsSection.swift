@@ -109,8 +109,6 @@ private struct LocationRow: View {
         let isScanning = viewModel.scanningMountPath == item.path
         let isScanned = node != nil && node?.unscannedMount == nil
         let includedBySettings = viewModel.isIncludedBySettings(item.kind)
-        // Another scan is running: switching this on would have to wait for it.
-        let otherScanRunning = viewModel.isScanningDisk && !isScanning
 
         HStack(spacing: 10) {
             Image(systemName: item.systemImage)
@@ -160,7 +158,7 @@ private struct LocationRow: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .labelsHidden()
-            .disabled(includedBySettings || otherScanRunning)
+            .disabled(includedBySettings)
             .help(toggleHelp(includedBySettings: includedBySettings, isScanning: isScanning))
         }
         .padding(.horizontal, 10)
@@ -184,6 +182,9 @@ private struct LocationRow: View {
         }
         if isScanning {
             return "Turn off to stop scanning \(item.title) and leave it out of future scans"
+        }
+        if viewModel.isScanningDisk {
+            return "Include \(item.title) in every scan. The scan that's running picks up the change."
         }
         return "Include \(item.title) in every scan. Turning this on scans it now."
     }
