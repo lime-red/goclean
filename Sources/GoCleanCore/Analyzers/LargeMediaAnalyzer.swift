@@ -36,197 +36,117 @@ public struct LargeMediaAnalyzer: Sendable {
         return .other
     }
 
+    /// Large files under `rootDirectory`, biggest first. Searches `existingTree` (the Disk Map's
+    /// results) when given; otherwise scans with the normal scan engine first, which follows
+    /// `scanOptions` (cloud storage, network shares, other volumes) and reports the number of files
+    /// scanned so far through `progress`.
     public func analyze(
         existingTree: FileNode? = nil,
         minimumBytes: UInt64 = 50 * 1024 * 1024,
         videosOnly: Bool = false,
-        includeSystemFiles: Bool = false
+        includeSystemFiles: Bool = false,
+        scanOptions: ScanOptions = .default,
+        progress: (@Sendable (Int) -> Void)? = nil
     ) async -> [CleanupItem] {
-        await Task.detached(priority: .userInitiated) {
-            let classifier = FileSafetyClassifier(homeDirectory: homeDirectory)
-            var items: [CleanupItem] = []
-
-            if let existingTree {
-                existingTree.walk { node in
-                    let nodeURL = node.url
-                    if node.isDirectory {
-                        if node.name == ".Trash" || node.name == ".git" || node.name == "node_modules" {
-                            return false
-                        }
-                        if !includeSystemFiles {
-                            if node.name.hasSuffix(".app") || node.name.hasSuffix(".framework") ||
-                                node.name.hasSuffix(".bundle") || node.name.hasSuffix(".photoslibrary") ||
-                                node.name.hasSuffix(".kext") || node.name == "CoreSimulator" ||
-                                classifier.isSystemOrProtectedPath(nodeURL) ||
-                                classifier.isInsideUserLibrary(nodeURL) ||
-                                nodeURL.standardizedFileURL.path == "\(homeDirectory.path)/Library" ||
-                                nodeURL.standardizedFileURL.path == "/Library" {
-                                return false
-                            }
-                        }
-                        // Prune entire subtrees smaller than threshold
-                        return node.physicalSize >= minimumBytes
-                    }
-                    guard !node.isCloudPlaceholder, node.physicalSize >= minimumBytes else { return false }
-
-                    let isSystem = classifier.isSystemOrProtectedPath(nodeURL) || classifier.isInsideUserLibrary(nodeURL)
-                    if !includeSystemFiles && isSystem {
-                        return false
-                    }
-
-                    let kind = Self.classifyMediaKind(fileName: node.name)
-                    if videosOnly && kind != .video { return false }
-
-                    let defaultConf: ConfidenceLevel
-                    let defaultReason: String
-                    if isSystem {
-                        defaultConf = .danger
-                        defaultReason = "System or Library file — do not remove unless you know its purpose."
-                    } else if kind == .archive && nodeURL.path.contains("/Downloads/") {
-                        defaultConf = .high
-                        defaultReason = "Safe to clean: downloaded archive/installer in Downloads."
-                    } else if kind == .video {
-                        defaultConf = .high
-                        defaultReason = "User video file (no system impact). Preview before moving to Trash."
-                    } else {
-                        defaultConf = .review
-                        defaultReason = "Large user \(kind.rawValue.lowercased()) occupying significant local storage."
-                    }
-
-                    let evaluated = classifier.classify(
-                        url: nodeURL,
-                        defaultConfidence: defaultConf,
-                        defaultRationale: defaultReason
-                    )
-
-                    items.append(CleanupItem(
-                        url: nodeURL,
-                        displayName: node.name,
-                        subtitle: nodeURL.deletingLastPathComponent().path,
-                        size: node.physicalSize,
-                        bucket: .largeMedia,
-                        confidence: evaluated.confidence,
-                        rationale: evaluated.rationale,
-                        lastModified: node.modificationDate,
-                        tag: kind.rawValue,
-                        isDirectory: false
-                    ))
-                    return false
+        var tree = existingTree
+        if tree == nil {
+            do {
+                for try await update in ConcurrentScanEngine().scan(url: rootDirectory, options: scanOptions) {
+                    progress?(update.scannedFiles)
+                    if update.isComplete { tree = update.rootNode }
                 }
-            } else {
-                items = Self.scanDirectly(
-                    root: rootDirectory,
-                    home: homeDirectory,
-                    minimumBytes: minimumBytes,
-                    videosOnly: videosOnly,
-                    includeSystemFiles: includeSystemFiles
-                )
+            } catch {
+                return []
             }
-
-            return items.sorted { $0.size > $1.size }
+        }
+        guard let tree, !Task.isCancelled else { return [] }
+        let homeDirectory = homeDirectory
+        return await Task.detached(priority: .userInitiated) {
+            Self.largeFiles(
+                in: tree,
+                home: homeDirectory,
+                minimumBytes: minimumBytes,
+                videosOnly: videosOnly,
+                includeSystemFiles: includeSystemFiles
+            )
         }.value
     }
 
-    private static func scanDirectly(
-        root: URL,
-        home: URL,
+    private static func largeFiles(
+        in tree: FileNode,
+        home homeDirectory: URL,
         minimumBytes: UInt64,
         videosOnly: Bool,
         includeSystemFiles: Bool
     ) -> [CleanupItem] {
-        let sfDatalessFlag: UInt32 = 0x4000_0000
-        let classifier = FileSafetyClassifier(homeDirectory: home)
+        let classifier = FileSafetyClassifier(homeDirectory: homeDirectory)
         var items: [CleanupItem] = []
-        var stack: [String] = [root.path]
-
-        while let currentPath = stack.popLast() {
-            if Task.isCancelled { break }
-            guard let dir = opendir(currentPath) else { continue }
-            let fd = dirfd(dir)
-
-            while let entryPtr = readdir(dir) {
-                let name = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr -> String in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                        String(cString: $0)
+        tree.walk { node in
+            let nodeURL = node.url
+            if node.isDirectory {
+                if node.name == ".Trash" || node.name == ".git" || node.name == "node_modules" {
+                    return false
+                }
+                if !includeSystemFiles {
+                    if node.name.hasSuffix(".app") || node.name.hasSuffix(".framework") ||
+                        node.name.hasSuffix(".bundle") || node.name.hasSuffix(".photoslibrary") ||
+                        node.name.hasSuffix(".kext") || node.name == "CoreSimulator" ||
+                        classifier.isSystemOrProtectedPath(nodeURL) ||
+                        classifier.isInsideUserLibrary(nodeURL) ||
+                        nodeURL.standardizedFileURL.path == "\(homeDirectory.path)/Library" ||
+                        nodeURL.standardizedFileURL.path == "/Library" {
+                        return false
                     }
                 }
-                if name == "." || name == ".." || name == ".Trash" || name == ".git" || name == "node_modules" {
-                    continue
-                }
-                if !includeSystemFiles && (name.hasSuffix(".app") || name.hasSuffix(".framework") || name.hasSuffix(".photoslibrary") || name.hasSuffix(".bundle")) {
-                    continue
-                }
-
-                var st = stat()
-                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-                let mode = st.st_mode & S_IFMT
-
-                let fullPath = currentPath == "/" ? "/\(name)" : "\(currentPath)/\(name)"
-                let fullURL = URL(fileURLWithPath: fullPath)
-
-                if mode == S_IFDIR {
-                    if !includeSystemFiles {
-                        if classifier.isSystemOrProtectedPath(fullURL) ||
-                            fullPath == "\(home.path)/Library" ||
-                            fullPath == "/Library" ||
-                            fullPath == "/Volumes" ||
-                            fullPath == "/dev" {
-                            continue
-                        }
-                    }
-                    stack.append(fullPath)
-                } else if mode == S_IFREG {
-                    let isDataless = (st.st_flags & sfDatalessFlag) != 0
-                    if isDataless { continue }
-                    let phys = UInt64(max(0, st.st_blocks)) * 512
-                    guard phys >= minimumBytes else { continue }
-
-                    let isSystem = classifier.isSystemOrProtectedPath(fullURL) || classifier.isInsideUserLibrary(fullURL)
-                    if !includeSystemFiles && isSystem { continue }
-
-                    let kind = classifyMediaKind(fileName: name)
-                    if videosOnly && kind != .video { continue }
-
-                    let defaultConf: ConfidenceLevel
-                    let defaultReason: String
-                    if isSystem {
-                        defaultConf = .danger
-                        defaultReason = "System or Library file — do not remove unless you know its purpose."
-                    } else if kind == .archive && fullPath.contains("/Downloads/") {
-                        defaultConf = .high
-                        defaultReason = "Safe to clean: downloaded archive/installer in Downloads."
-                    } else if kind == .video {
-                        defaultConf = .high
-                        defaultReason = "User video file (no system impact). Preview before moving to Trash."
-                    } else {
-                        defaultConf = .review
-                        defaultReason = "Large user \(kind.rawValue.lowercased()) occupying significant local storage."
-                    }
-
-                    let evaluated = classifier.classify(
-                        url: fullURL,
-                        defaultConfidence: defaultConf,
-                        defaultRationale: defaultReason
-                    )
-
-                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-                    items.append(CleanupItem(
-                        url: fullURL,
-                        displayName: name,
-                        subtitle: fullURL.deletingLastPathComponent().path,
-                        size: phys,
-                        bucket: .largeMedia,
-                        confidence: evaluated.confidence,
-                        rationale: evaluated.rationale,
-                        lastModified: modDate,
-                        tag: kind.rawValue,
-                        isDirectory: false
-                    ))
-                }
+                // Prune entire subtrees smaller than threshold
+                return node.physicalSize >= minimumBytes
             }
-            closedir(dir)
-        }
+            guard !node.isCloudPlaceholder, node.physicalSize >= minimumBytes else { return false }
 
-        return items
+            let isSystem = classifier.isSystemOrProtectedPath(nodeURL) || classifier.isInsideUserLibrary(nodeURL)
+            if !includeSystemFiles && isSystem {
+                return false
+            }
+
+            let kind = Self.classifyMediaKind(fileName: node.name)
+            if videosOnly && kind != .video { return false }
+
+            let defaultConf: ConfidenceLevel
+            let defaultReason: String
+            if isSystem {
+                defaultConf = .danger
+                defaultReason = "System or Library file — do not remove unless you know its purpose."
+            } else if kind == .archive && nodeURL.path.contains("/Downloads/") {
+                defaultConf = .high
+                defaultReason = "Safe to clean: downloaded archive/installer in Downloads."
+            } else if kind == .video {
+                defaultConf = .high
+                defaultReason = "User video file (no system impact). Preview before moving to Trash."
+            } else {
+                defaultConf = .review
+                defaultReason = "Large user \(kind.rawValue.lowercased()) occupying significant local storage."
+            }
+
+            let evaluated = classifier.classify(
+                url: nodeURL,
+                defaultConfidence: defaultConf,
+                defaultRationale: defaultReason
+            )
+
+            items.append(CleanupItem(
+                url: nodeURL,
+                displayName: node.name,
+                subtitle: nodeURL.deletingLastPathComponent().path,
+                size: node.physicalSize,
+                bucket: .largeMedia,
+                confidence: evaluated.confidence,
+                rationale: evaluated.rationale,
+                lastModified: node.modificationDate,
+                tag: kind.rawValue,
+                isDirectory: false
+            ))
+            return false
+        }
+        return items.sorted { $0.size > $1.size }
     }
 }

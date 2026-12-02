@@ -19,6 +19,11 @@ public struct LargeMediaView: View {
         }
     }
 
+    private var largeMediaProgressText: String? {
+        guard let files = viewModel.largeMediaScannedFiles else { return nil }
+        return "Scanned \(files.formatted()) files…"
+    }
+
     public var body: some View {
         VStack(spacing: 16) {
             BucketHeaderView(
@@ -41,7 +46,8 @@ public struct LargeMediaView: View {
                     description: "Scans your personal folders while hiding macOS system files by default. Every item is badged Safe, Review, or Danger with instant Quick Look preview.",
                     actionTitle: "Scan Large Media",
                     accentColor: GoCleanTheme.accentCoral,
-                    isLoading: viewModel.isScanningLargeMedia
+                    isLoading: viewModel.isScanningLargeMedia,
+                    progressText: largeMediaProgressText
                 ) {
                     Task { await viewModel.scanLargeMedia() }
                 }
@@ -52,7 +58,8 @@ public struct LargeMediaView: View {
                     description: "Try lowering the minimum file size threshold, clearing the safety filter, or toggling off 'Videos Only'.",
                     actionTitle: "Scan Again",
                     accentColor: GoCleanTheme.accentEmerald,
-                    isLoading: viewModel.isScanningLargeMedia
+                    isLoading: viewModel.isScanningLargeMedia,
+                    progressText: largeMediaProgressText
                 ) {
                     Task { await viewModel.scanLargeMedia() }
                 }

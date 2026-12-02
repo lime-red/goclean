@@ -175,6 +175,8 @@ public final class AppViewModel {
     public var largeMediaItems: [CleanupItem] = []
     public var isScanningLargeMedia: Bool = false
     public var hasScannedLargeMedia: Bool = false
+    /// Files scanned so far while Large Media builds its own tree (no Disk Map results to search).
+    public var largeMediaScannedFiles: Int?
     public var largeMediaThresholdMB: Int = 50
     public var largeMediaVideosOnly: Bool = true
     public var largeMediaIncludeSystemFiles: Bool = false
@@ -651,8 +653,16 @@ public final class AppViewModel {
             existingTree: rootNode,
             minimumBytes: thresholdBytes,
             videosOnly: largeMediaVideosOnly,
-            includeSystemFiles: largeMediaIncludeSystemFiles
+            includeSystemFiles: largeMediaIncludeSystemFiles,
+            scanOptions: currentScanOptions,
+            progress: { [weak self] files in
+                Task { @MainActor in
+                    guard let self, self.isScanningLargeMedia else { return }
+                    self.largeMediaScannedFiles = files
+                }
+            }
         )
+        largeMediaScannedFiles = nil
         largeMediaItems = results
         hasScannedLargeMedia = true
         isScanningLargeMedia = false

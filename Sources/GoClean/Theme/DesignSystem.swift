@@ -453,6 +453,8 @@ public struct EmptyBucketStateView: View {
     public let actionTitle: String
     public let accentColor: Color
     public let isLoading: Bool
+    /// Shown under the title while loading, e.g. "Scanned 12,345 files…".
+    public var progressText: String? = nil
     public let action: () -> Void
 
     public var body: some View {
@@ -472,6 +474,11 @@ public struct EmptyBucketStateView: View {
             }
             Text(isLoading ? "Analyzing your Mac…" : title)
                 .font(.title3.weight(.semibold))
+            if isLoading, let progressText {
+                Text(progressText)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             Text(description)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
