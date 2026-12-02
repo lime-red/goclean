@@ -115,10 +115,92 @@ public struct MountLocation: Sendable, Hashable, Identifiable {
 
 /// A File Provider folder under `~/Library/CloudStorage`, named `<Provider>` or `<Provider>-<account>`.
 public struct CloudStorageFolder: Sendable, Hashable, Identifiable {
-    public let path: String
+    /// Whether a provider still stands behind the folder.
+    public enum Status: Sendable, Hashable {
+        /// Its File Provider extension is installed, or GoClean couldn't tell.
+        case active
+        /// Marked as a File Provider folder, but its extension is gone: the provider was
+        /// uninstalled and left the folder behind. Only Finder can clean it up.
+        case orphaned(extensionID: String)
+        /// No File Provider marker: an ordinary folder someone made here.
+        case plainFolder
+    }
 
-    public init(path: String) {
+    /// Reading a folder's File Provider marker (`com.apple.file-provider-domain-id`).
+    public enum Marker: Sendable, Equatable {
+        /// `<extension bundle id>/<domain id>`.
+        case present(String)
+        case absent
+        case unreadable
+    }
+
+    public let path: String
+    public let status: Status
+
+    public init(path: String, status: Status = .active) {
         self.path = path
+        self.status = status
+    }
+
+    /// The status of a folder with this marker, given the installed File Provider extensions
+    /// (nil when they couldn't be listed). When in doubt it's `.active`: missing an orphan is
+    /// better than calling a live provider dead.
+    public static func status(marker: Marker, installedExtensions: Set<String>?) -> Status {
+        switch marker {
+        case .absent:
+            return .plainFolder
+        case .unreadable:
+            return .active
+        case .present(let domainID):
+            let extensionID = domainID.split(separator: "/", maxSplits: 1).first.map(String.init) ?? domainID
+            guard let installed = installedExtensions, !extensionID.isEmpty else { return .active }
+            return installed.contains(extensionID) ? .active : .orphaned(extensionID: extensionID)
+        }
+    }
+
+    /// The File Provider marker of the folder at `path`.
+    public static func marker(atPath path: String) -> Marker {
+        let name = "com.apple.file-provider-domain-id"
+        let size = getxattr(path, name, nil, 0, 0, 0)
+        if size < 0 { return errno == ENOATTR ? .absent : .unreadable }
+        var buffer = [UInt8](repeating: 0, count: size)
+        let read = getxattr(path, name, &buffer, size, 0, 0)
+        guard read >= 0 else { return errno == ENOATTR ? .absent : .unreadable }
+        let bytes = buffer.prefix(read).prefix { $0 != 0 }
+        guard let text = String(bytes: bytes, encoding: .utf8), !text.isEmpty else { return .unreadable }
+        return .present(text)
+    }
+
+    /// Bundle ids of the installed File Provider extensions, from `pluginkit`; nil if it fails.
+    public static func installedFileProviderExtensions() -> Set<String>? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+        process.arguments = ["-m", "-p", "com.apple.fileprovider-nonui"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else { return nil }
+        let ids = extensionIDs(fromPluginkitOutput: text)
+        return ids.isEmpty ? nil : ids
+    }
+
+    /// Parses `pluginkit -m` lines such as `     com.getdropbox.dropbox.fileprovider(280.4.5053)`,
+    /// which may start with an election mark (`+`, `-`, `!`, `=`, `?`).
+    public static func extensionIDs(fromPluginkitOutput text: String) -> Set<String> {
+        var ids = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            var token = line.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            if let mark = token.first, "+-!=?".contains(mark) { token.removeFirst() }
+            if token.isEmpty, let next = line.split(whereSeparator: \.isWhitespace).dropFirst().first {
+                token = String(next)
+            }
+            if let paren = token.firstIndex(of: "(") { token = String(token[..<paren]) }
+            if token.contains(".") { ids.insert(token) }
+        }
+        return ids
     }
 
     public var id: String { path }
@@ -345,18 +427,24 @@ public struct MountBoundary: Sendable {
 
     /// The cloud storage folders of the user whose home folder is `home`, as Finder lists them under
     /// Locations. Reads one directory; the providers' own folders aren't listed.
+    /// Each folder's status comes from its File Provider marker and the installed extensions.
     public static func cloudStorageFolders(home: URL) -> [CloudStorageFolder] {
         let base = home.appendingPathComponent("Library/CloudStorage", isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
-        return names
-            .filter { !$0.hasPrefix(".") }
+        let visible = names.filter { !$0.hasPrefix(".") }
+        let installed = visible.isEmpty ? nil : CloudStorageFolder.installedFileProviderExtensions()
+        return visible
             .compactMap { name -> CloudStorageFolder? in
                 var isDir: ObjCBool = false
                 let path = base.appendingPathComponent(name).path
                 guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
                     return nil
                 }
-                return CloudStorageFolder(path: path)
+                let status = CloudStorageFolder.status(
+                    marker: CloudStorageFolder.marker(atPath: path),
+                    installedExtensions: installed
+                )
+                return CloudStorageFolder(path: path, status: status)
             }
             .sorted { $0.providerName.localizedCaseInsensitiveCompare($1.providerName) == .orderedAscending }
     }

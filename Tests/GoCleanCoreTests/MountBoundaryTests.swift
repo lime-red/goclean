@@ -221,6 +221,45 @@ final class MountBoundaryTests: XCTestCase {
         XCTAssertNil(dropbox.accountName)
     }
 
+    func testCloudStorageFolderStatusFromItsMarker() {
+        let installed: Set<String> = ["com.getdropbox.dropbox.fileprovider", "dk.andersborum.s3.finder"]
+        XCTAssertEqual(
+            CloudStorageFolder.status(marker: .present("com.getdropbox.dropbox.fileprovider/f8c1"), installedExtensions: installed),
+            .active
+        )
+        XCTAssertEqual(
+            CloudStorageFolder.status(marker: .present("com.expandrive.fileprovider/abc"), installedExtensions: installed),
+            .orphaned(extensionID: "com.expandrive.fileprovider")
+        )
+        XCTAssertEqual(CloudStorageFolder.status(marker: .absent, installedExtensions: installed), .plainFolder)
+        // When in doubt, a folder counts as a live provider.
+        XCTAssertEqual(CloudStorageFolder.status(marker: .unreadable, installedExtensions: installed), .active)
+        XCTAssertEqual(
+            CloudStorageFolder.status(marker: .present("com.expandrive.fileprovider/abc"), installedExtensions: nil),
+            .active
+        )
+    }
+
+    func testPluginkitOutputParsing() {
+        let output = """
+                 com.apple.Photos.PhotosFileProvider(12.0)    AF8F    2026-10-08 07:56:13 +0000    /System/Applications/Photos.app
+            +    com.getdropbox.dropbox.fileprovider(280.4.5053)
+            -com.microsoft.OneDrive-mac.FileProvider(26.189.0928)
+             (3 plug-ins)
+            """
+        XCTAssertEqual(
+            CloudStorageFolder.extensionIDs(fromPluginkitOutput: output),
+            ["com.apple.Photos.PhotosFileProvider", "com.getdropbox.dropbox.fileprovider", "com.microsoft.OneDrive-mac.FileProvider"]
+        )
+    }
+
+    func testFolderWithoutAMarkerIsAPlainFolder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertEqual(CloudStorageFolder.marker(atPath: dir.path), .absent)
+    }
+
     func testReplaceChildGraftsSubtreeAndUpdatesTotals() {
         let root = FileNode(name: "me", isDirectory: true, rootBaseURL: URL(fileURLWithPath: "/Users/me"))
         let library = FileNode(name: "Library", isDirectory: true, parent: root)

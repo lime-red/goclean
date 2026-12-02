@@ -1,3 +1,4 @@
+import AppKit
 import GoCleanCore
 import SwiftUI
 
@@ -8,16 +9,30 @@ struct ScanLocationItem: Identifiable {
     let subtitle: String?
     let systemImage: String
     let kind: MountKind
+    /// A cloud storage folder whose provider was uninstalled; only Finder can clean it up.
+    var isOrphaned = false
 
     var id: String { path }
     var folderName: String { (path as NSString).lastPathComponent }
 
     init(cloudFolder folder: CloudStorageFolder) {
         path = folder.path
-        title = folder.providerName
-        subtitle = folder.accountName
-        systemImage = "cloud"
         kind = .cloudStorage
+        switch folder.status {
+        case .active:
+            title = folder.providerName
+            subtitle = folder.accountName
+            systemImage = "cloud"
+        case .orphaned:
+            title = folder.providerName
+            subtitle = "Provider no longer installed"
+            systemImage = "exclamationmark.icloud"
+            isOrphaned = true
+        case .plainFolder:
+            title = folder.folderName
+            subtitle = "Not a cloud provider"
+            systemImage = "folder"
+        }
     }
 
     init(mount: MountLocation) {
@@ -130,6 +145,17 @@ private struct LocationRow: View {
             }
 
             Spacer(minLength: 6)
+
+            if item.isOrphaned {
+                Button("Open in Finder") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: item.path, isDirectory: true))
+                }
+                .controlSize(.small)
+                .help("""
+                    The app that made this folder is gone. Open it in Finder, which offers to \
+                    remove the folder; it can't be deleted any other way.
+                    """)
+            }
 
             Group {
                 if isScanning {
