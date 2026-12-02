@@ -71,6 +71,11 @@ public struct MainSplitView: View {
                         Button("Full Disk Scan (\(ConcurrentScanEngine.startupDiskName))") {
                             viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
                         }
+                        ForEach(viewModel.volumes.filter { !$0.isRootVolume }) { volume in
+                            Button("Scan \(volume.name)") {
+                                viewModel.startDiskScan(url: volume.url)
+                            }
+                        }
                         Divider()
                         Button("Choose Folder…") {
                             viewModel.pickCustomFolderAndScan()
@@ -257,32 +262,11 @@ public struct MainSplitView: View {
                 }
                 .buttonStyle(.plain)
             }
-            if let rootVol = viewModel.volumes.first(where: \.isRootVolume) ?? viewModel.volumes.first {
-                HStack {
-                    Image(systemName: "internaldrive.fill")
-                        .foregroundStyle(GoCleanTheme.accentTeal)
-                    Text(rootVol.name)
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Text("\(ByteFormatting.string(from: rootVol.importantAvailableCapacity)) free")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            // Every connected drive, startup disk first. Click one to map it.
+            ForEach(viewModel.volumes) { volume in
+                VolumeUsageRow(volume: volume, isBusy: viewModel.isScanningDisk) {
+                    viewModel.startDiskScan(url: volume.url)
                 }
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.1))
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [GoCleanTheme.accentTeal, GoCleanTheme.accentIndigo],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: max(6, geo.size.width * rootVol.usedFraction))
-                    }
-                }
-                .frame(height: 5)
             }
         }
         .padding(.horizontal, 14)
@@ -514,5 +498,59 @@ private struct SidebarRow: View {
         }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
+    }
+}
+
+/// One connected drive in the sidebar: its name, free space and a usage bar. Clicking it maps the drive.
+private struct VolumeUsageRow: View {
+    let volume: VolumeInfo
+    let isBusy: Bool
+    let onScan: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onScan) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Image(systemName: volume.isRootVolume
+                          ? "internaldrive.fill"
+                          : (volume.isRemovable ? "externaldrive.fill" : "externaldrive"))
+                        .foregroundStyle(GoCleanTheme.accentTeal)
+                    Text(volume.name)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(ByteFormatting.string(from: volume.importantAvailableCapacity)) free")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.1))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [GoCleanTheme.accentTeal, GoCleanTheme.accentIndigo],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(6, geo.size.width * volume.usedFraction))
+                    }
+                }
+                .frame(height: 5)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered && !isBusy ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .onHover { isHovered = $0 }
+        .help("Map \(volume.name): \(ByteFormatting.string(from: volume.usedCapacity)) used of \(ByteFormatting.string(from: volume.totalCapacity))")
     }
 }

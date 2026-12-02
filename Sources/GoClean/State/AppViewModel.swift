@@ -208,8 +208,32 @@ public final class AppViewModel {
     private let executor = CleanupExecutor()
     private let permissionMonitor = PermissionMonitor()
 
+    @ObservationIgnored private var volumeObservers: [NSObjectProtocol] = []
+
     public init() {
         refreshEnvironment()
+        // Follow drives being connected, ejected or renamed.
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            volumeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.volumesDidChange() }
+            })
+        }
+    }
+
+    private func volumesDidChange() {
+        volumes = ConcurrentScanEngine.mountedVolumes()
+        if rootNode != nil {
+            mountLocations = Self.mountLocations(inside: scanTargetURL)
+        }
+    }
+
+    /// Network shares and other volumes inside `target` that its scan can reach. A full disk scan
+    /// skips `/Volumes`, so the other drives there aren't listed; they're scanned on their own.
+    private static func mountLocations(inside target: URL) -> [MountLocation] {
+        let locations = MountTable.current().browsableMounts(inside: target.path)
+        guard target.path == "/" else { return locations }
+        return locations.filter { !ConcurrentScanEngine.isSkippedByFullDiskScan($0.path) }
     }
 
     public func refreshEnvironment() {
@@ -256,7 +280,7 @@ public final class AppViewModel {
         zoomHistory = []
         attemptedFollowUpScans = []
         cloudFolders = Self.cloudFolders(inside: target)
-        mountLocations = MountTable.current().browsableMounts(inside: target.path)
+        mountLocations = Self.mountLocations(inside: target)
 
         if navigateToMap {
             selectedSection = .diskMap

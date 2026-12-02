@@ -65,15 +65,22 @@ public final class ConcurrentScanEngine: Sendable {
     public init() {}
 
     /// The startup disk's name as Finder shows it, e.g. "Macintosh HD" unless the user renamed it.
-    public static let startupDiskName: String = {
+    /// Read each time, so a rename while the app runs is picked up.
+    public static var startupDiskName: String {
         let values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeNameKey])
         return values?.volumeLocalizedName ?? values?.volumeName ?? "Macintosh HD"
-    }()
+    }
+
+    /// True for paths a full disk scan of `/` leaves out, such as other drives under `/Volumes`.
+    public static func isSkippedByFullDiskScan(_ path: String) -> Bool {
+        rootExcludedPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
 
     /// Enumerates mounted local and external volumes with APFS capacity telemetry.
     public static func mountedVolumes() -> [VolumeInfo] {
         let keys: [URLResourceKey] = [
             .volumeNameKey,
+            .volumeLocalizedNameKey,
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey,
@@ -100,7 +107,7 @@ public final class ConcurrentScanEngine: Sendable {
             let importantAvailable = UInt64(max(0, values.volumeAvailableCapacityForImportantUsage ?? Int64(available)))
             let isRoot = values.volumeIsRootFileSystem ?? (url.path == "/")
             let isRemovable = values.volumeIsRemovable ?? false
-            let name = values.volumeName ?? (isRoot ? startupDiskName : url.lastPathComponent)
+            let name = values.volumeLocalizedName ?? values.volumeName ?? (isRoot ? startupDiskName : url.lastPathComponent)
 
             volumes.append(VolumeInfo(
                 id: url.standardizedFileURL.path,
