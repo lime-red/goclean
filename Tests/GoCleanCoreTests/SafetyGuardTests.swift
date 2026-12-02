@@ -85,4 +85,23 @@ final class SafetyGuardTests: XCTestCase {
         XCTAssertEqual(result.freedBytes, 4_096)
         XCTAssertFalse(FileManager.default.fileExists(atPath: safeFile.path))
     }
+
+    func testFailureReasonIncludesTheUnderlyingError() {
+        let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM), userInfo: [
+            NSLocalizedDescriptionKey: "Operation not permitted",
+        ])
+        let error = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: [
+            NSLocalizedDescriptionKey: "“receipt.pdf” couldn’t be moved to the trash.",
+            NSUnderlyingErrorKey: underlying,
+        ])
+        XCTAssertEqual(
+            CleanupExecutor.failureReason(for: error),
+            "“receipt.pdf” couldn’t be moved to the trash. (Operation not permitted)"
+        )
+
+        let bare = NSError(domain: NSCocoaErrorDomain, code: 513, userInfo: [
+            NSLocalizedDescriptionKey: "No permission.",
+        ])
+        XCTAssertEqual(CleanupExecutor.failureReason(for: bare), "No permission. (NSCocoaErrorDomain 513)")
+    }
 }

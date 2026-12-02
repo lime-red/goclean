@@ -5,6 +5,9 @@ import SwiftUI
 /// (Orbital Map / Treemap / Tree List), live scan progress bar, and bidirectional file inspector.
 public struct DiskMapContainerView: View {
     @Bindable public var viewModel: AppViewModel
+    /// The folder whose file list was expanded past the first `listRowLimit` rows.
+    @State private var fullListNodeID: UUID?
+    private static let listRowLimit = 250
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -12,11 +15,35 @@ public struct DiskMapContainerView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            topControlBar
+            DiskMapTopBar(viewModel: viewModel)
             Divider()
+
+            if viewModel.isScanningDisk {
+                ScanStatusStrip(viewModel: viewModel)
+                Divider()
+            }
+
+            if !viewModel.isScanningDisk, !viewModel.skippedMounts.isEmpty, viewModel.rootNode != nil {
+                skippedMountsBanner
+                Divider()
+            }
 
             if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
                 mainWorkspace(zoomNode: zoomNode)
+                    .overlay(alignment: .top) {
+                        if viewModel.showScanClickHint {
+                            Label("Folders open when the scan finishes", systemImage: "hourglass")
+                                .font(.callout.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.regularMaterial, in: Capsule())
+                                .shadow(radius: 6, y: 2)
+                                .padding(.top, 14)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.2), value: viewModel.showScanClickHint)
             } else {
                 EmptyBucketStateView(
                     systemImage: "circle.hexagongrid.circle.fill",
@@ -32,70 +59,46 @@ public struct DiskMapContainerView: View {
         }
     }
 
-    // MARK: - Top Control Bar & Breadcrumbs
+    // MARK: - Skipped Mounts
 
-    private var topControlBar: some View {
-        HStack(spacing: 12) {
-            if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        let chain = zoomNode.breadcrumbChain
-                        ForEach(Array(chain.enumerated()), id: \.element.id) { idx, node in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            Button {
-                                viewModel.zoomTo(node: node)
-                            } label: {
-                                Text(node.name)
-                                    .font(.caption.weight(idx == chain.count - 1 ? .bold : .medium))
-                                    .foregroundStyle(idx == chain.count - 1 ? .primary : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        idx == chain.count - 1 ? Color.primary.opacity(0.08) : Color.clear,
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else {
-                Text("Disk Map")
-                    .font(.headline)
+    private var skippedMountsBanner: some View {
+        let mounts = viewModel.skippedMounts
+        let names = mounts.prefix(3).map { $0.url.lastPathComponent }.joined(separator: ", ")
+        let more = mounts.count > 3 ? " and \(mounts.count - 3) more" : ""
+        let hasRemote = mounts.contains { $0.kind != .localVolume }
+        let atRoot = viewModel.currentZoomNode == nil || viewModel.currentZoomNode === viewModel.rootNode
+        return HStack(spacing: 10) {
+            Image(systemName: "externaldrive.badge.xmark")
+                .foregroundStyle(GoCleanTheme.accentSky)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(mounts.count == 1 ? "1 folder was not scanned" : "\(mounts.count) folders were not scanned")
+                    .font(.caption.weight(.semibold))
+                Text("\(names)\(more). Click one in the list to scan it into these results.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-
             Spacer()
-
-            if viewModel.isScanningDisk, let progress = viewModel.scanProgress {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("\(progress.scannedFiles.formatted()) files • \(ByteFormatting.string(from: progress.scannedBytes))")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+            if !atRoot && (!viewModel.cloudFolders.isEmpty || !viewModel.mountLocations.isEmpty),
+               let root = viewModel.rootNode {
+                Button("Show Locations") {
+                    viewModel.zoomTo(node: root)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(GoCleanTheme.accentTeal.opacity(0.12), in: Capsule())
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-
-            Picker("View Mode", selection: $viewModel.diskMapMode) {
-                ForEach(DiskMapViewMode.allCases) { mode in
-                    Label(mode.rawValue, systemImage: mode.systemImage)
-                        .tag(mode)
+            if hasRemote && !viewModel.includeNetworkMounts {
+                Button("Rescan Including Network & Cloud Mounts") {
+                    viewModel.rescanIncludingNetworkMounts()
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.vertical, 8)
+        .background(GoCleanTheme.accentSky.opacity(0.08))
     }
 
     // MARK: - Split Workspace
@@ -109,11 +112,12 @@ public struct DiskMapContainerView: View {
                     rootNode: zoomNode,
                     hoveredNodeID: $viewModel.hoveredNodeID,
                     selectedNodeID: $viewModel.selectedNodeID,
-                    canZoomOut: zoomNode.parent != nil,
+                    canZoomOut: viewModel.zoomOutTarget != nil,
                     onZoomIn: { viewModel.zoomTo(node: $0) },
                     onZoomOut: { viewModel.zoomOut() },
                     onStageNode: { viewModel.stageNode($0) }
                 )
+                .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -130,6 +134,7 @@ public struct DiskMapContainerView: View {
                     onZoomIn: { viewModel.zoomTo(node: $0) },
                     onStageNode: { viewModel.stageNode($0) }
                 )
+                .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -152,19 +157,45 @@ public struct DiskMapContainerView: View {
                     Text(zoomNode.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize))")
+                    Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    let tally = zoomNode.cloudTally
+                    if tally.cloudOnlyFiles > 0 {
+                        let online = ByteFormatting.string(from: tally.cloudOnlyBytes)
+                        let total = tally.cloudOnlyFiles + tally.downloadedFiles
+                        Label(tally.downloadedFiles == 0
+                              ? "All \(tally.cloudOnlyFiles.formatted()) \(tally.cloudOnlyFiles == 1 ? "file is" : "files are") cloud only • \(online) online"
+                              : "Partly downloaded: \(tally.downloadedFiles.formatted()) of \(total.formatted()) files on this Mac • \(online) more online",
+                              systemImage: tally.downloadedFiles == 0 ? "cloud" : "icloud.and.arrow.down")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("Counts every file in this folder and the folders inside it, apart from Finder's own .DS_Store files. Cloud-only files take no space on this Mac, so they're listed after the downloaded files and left out of the map, which shows space used on disk.")
+                    }
                 }
                 Spacer()
-                if zoomNode.parent != nil {
+                if zoomNode.unscannedMount == nil {
                     Button {
-                        viewModel.zoomOut()
+                        viewModel.rescanCurrentFolder()
                     } label: {
-                        Label("Up", systemImage: "arrow.up.left")
+                        Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(viewModel.isScanningDisk)
+                    .help(zoomNode.parent == nil ? "Rescan \(zoomNode.name)" : "Rescan \(zoomNode.name), keeping the rest of the results")
+                }
+                if let target = viewModel.zoomOutTarget {
+                    let goesBack = viewModel.zoomOutGoesBack
+                    Button {
+                        viewModel.zoomOut()
+                    } label: {
+                        Label(goesBack ? "Back" : "Up",
+                              systemImage: goesBack ? "chevron.backward" : "arrow.up.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(goesBack ? "Back to \(target.name)" : "Up to \(target.name)")
                 }
             }
             .padding(.horizontal, 14)
@@ -175,12 +206,42 @@ public struct DiskMapContainerView: View {
 
             ScrollView {
                 LazyVStack(spacing: 4) {
-                    ForEach(Array(zoomNode.children.prefix(250).enumerated()), id: \.element.id) { idx, child in
+                    let _ = viewModel.treeRevision
+                    if zoomNode.parent == nil {
+                        if !viewModel.cloudFolders.isEmpty {
+                            LocationsSection(
+                                viewModel: viewModel,
+                                title: "Cloud Storage",
+                                systemImage: "cloud",
+                                expandedKey: "GoClean.cloudSectionExpanded",
+                                items: viewModel.cloudFolders.map(ScanLocationItem.init(cloudFolder:))
+                            )
+                            .padding(.bottom, 6)
+                        }
+                        if !viewModel.mountLocations.isEmpty {
+                            LocationsSection(
+                                viewModel: viewModel,
+                                title: viewModel.mountLocations.allSatisfy { $0.kind == .network } ? "Network" : "Network & Volumes",
+                                systemImage: "network",
+                                expandedKey: "GoClean.networkSectionExpanded",
+                                items: viewModel.mountLocations.map(ScanLocationItem.init(mount:))
+                            )
+                            .padding(.bottom, 6)
+                        }
+                    }
+                    let showsAll = fullListNodeID == zoomNode.id
+                    let rowLimit = showsAll ? zoomNode.children.count : Self.listRowLimit
+                    ForEach(Array(zoomNode.children.prefix(rowLimit).enumerated()), id: \.element.id) { idx, child in
                         FileInspectorRow(
                             node: child,
                             parentTotal: max(1, zoomNode.physicalSize),
                             accentColor: GoCleanTheme.orbitalColor(for: child, ringDepth: 0, siblingIndex: idx),
                             isHovered: viewModel.hoveredNodeID == child.id,
+                            isStillScanning: viewModel.scanningMountPath.map { $0 == child.url.path }
+                                ?? (viewModel.isScanningDisk
+                                && child.isDirectory
+                                && child.unscannedMount == nil
+                                && !(viewModel.scanProgress?.completedTopLevelIDs.contains(child.id) ?? false)),
                             isStaged: viewModel.isStaged(url: child.url),
                             onSelect: {
                                 if child.isDirectory {
@@ -205,6 +266,29 @@ public struct DiskMapContainerView: View {
                             }
                         }
                     }
+                    if zoomNode.children.count > rowLimit {
+                        let hidden = zoomNode.children.dropFirst(rowLimit)
+                        let hiddenCloudOnly = hidden.filter(\.isCloudPlaceholder).count
+                        Button {
+                            fullListNodeID = zoomNode.id
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("Show \(hidden.count.formatted()) more")
+                                    .font(.caption.weight(.semibold))
+                                Text(hiddenCloudOnly > 0
+                                     ? "Smaller items, including \(hiddenCloudOnly.formatted()) cloud-only files"
+                                     : "The smaller items in this folder")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 4)
+                    }
                 }
                 .padding(10)
             }
@@ -217,14 +301,24 @@ private struct FileInspectorRow: View {
     let parentTotal: UInt64
     let accentColor: Color
     let isHovered: Bool
+    let isStillScanning: Bool
     let isStaged: Bool
     let onSelect: () -> Void
     let onToggleStage: () -> Void
 
+    private var iconName: String {
+        switch node.unscannedMount {
+        case .network: return "network"
+        case .fuse, .cloudStorage: return "cloud"
+        case .localVolume: return "externaldrive"
+        case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "cloud" : "doc.fill")
+        }
+    }
+
     var body: some View {
         let fraction = min(1.0, Double(node.physicalSize) / Double(parentTotal))
         HStack(spacing: 10) {
-            Image(systemName: node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "icloud" : "doc.fill"))
+            Image(systemName: iconName)
                 .font(.system(size: 14))
                 .foregroundStyle(accentColor)
                 .frame(width: 20)
@@ -236,13 +330,32 @@ private struct FileInspectorRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if node.isCloudPlaceholder {
-                        Text("iCloud")
+                    if isStillScanning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .help("Still scanning this folder")
+                    }
+
+                    if node.isCloudPlaceholder || node.isEntirelyCloudOnly {
+                        Text("Cloud only")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
                             .foregroundStyle(GoCleanTheme.accentSky)
+                            .help(node.isDirectory
+                                  ? "Nothing in this folder is downloaded: all \(node.cloudTally.cloudOnlyFiles.formatted()) files inside are stored in the cloud (worked out from its contents)"
+                                  : "Not downloaded: stored in the cloud, it takes no space on this Mac")
+                    }
+
+                    if let mount = node.unscannedMount {
+                        Text("\(mount.displayName) · not scanned")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(GoCleanTheme.accentSky.opacity(0.16), in: Capsule())
+                            .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("Click to scan it into these results")
                     }
                 }
 
@@ -259,7 +372,7 @@ private struct FileInspectorRow: View {
 
             Spacer(minLength: 4)
 
-            Text(ByteFormatting.string(from: node.physicalSize))
+            Text(node.unscannedMount == nil ? ByteFormatting.string(from: node.physicalSize) : "—")
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
 
@@ -290,6 +403,7 @@ private struct FileInspectorRow: View {
                         .foregroundStyle(isStaged ? GoCleanTheme.accentEmerald : accentColor)
                 }
                 .buttonStyle(.plain)
+                .disabled(node.unscannedMount != nil)
                 .help(isStaged ? "Remove from Collector" : "Stage in Collector")
             }
         }

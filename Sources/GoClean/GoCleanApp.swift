@@ -71,5 +71,9 @@ struct GoCleanApp: App {
                 }
             }
         }
+
+        Settings {
+            SettingsView(viewModel: viewModel)
+        }
     }
 }

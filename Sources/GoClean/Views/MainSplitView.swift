@@ -16,23 +16,26 @@ public struct MainSplitView: View {
             sidebarContent
                 .navigationSplitViewColumnWidth(min: 234, ideal: 258, max: 300)
         } detail: {
-            ZStack(alignment: .bottom) {
-                detailBackdrop
-                    .ignoresSafeArea()
+            // The footer sits below the content rather than in a safe-area inset: AppKit-backed views
+            // such as HSplitView ignore the inset, which let lists scroll underneath the footer.
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottom) {
+                    detailBackdrop
+                        .ignoresSafeArea()
 
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.bottom, viewModel.stagedItems.isEmpty ? 0 : 78)
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.bottom, viewModel.stagedItems.isEmpty ? 0 : 78)
 
-                if !viewModel.stagedItems.isEmpty {
-                    CollectorDockView(viewModel: viewModel)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    if !viewModel.stagedItems.isEmpty {
+                        CollectorDockView(viewModel: viewModel)
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 14)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: viewModel.stagedItems.isEmpty)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+                .animation(.spring(response: 0.34, dampingFraction: 0.84), value: viewModel.stagedItems.isEmpty)
+
                 cautionFooterBanner
             }
         }
@@ -217,31 +220,16 @@ public struct MainSplitView: View {
     }
 
     private func sidebarRow(_ section: SidebarSection, accent: Color, isBusy: Bool = false) -> some View {
-        let badgeBytes = viewModel.sidebarBadgeBytes(for: section)
-        return HStack(spacing: 9) {
-            Image(systemName: section.systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(width: 20)
-
-            Text(section.rawValue)
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if isBusy {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if badgeBytes > 0 {
-                Text(ByteFormatting.string(from: badgeBytes))
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-            }
-        }
+        // The Disk Map row offers a rescan of the last scan on hover, once there are results.
+        let canRescan = section == .diskMap && viewModel.rootNode != nil && !viewModel.isScanningDisk
+        return SidebarRow(
+            section: section,
+            accent: accent,
+            isBusy: isBusy,
+            badgeBytes: viewModel.sidebarBadgeBytes(for: section),
+            rescanHelp: "Rescan \((viewModel.scanTargetURL.path as NSString).abbreviatingWithTildeInPath)",
+            onRescan: canRescan ? { viewModel.rescanAll() } : nil
+        )
         .tag(section)
     }
 
@@ -342,9 +330,34 @@ private struct CleanupToastView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(result.mode == .moveToTrash ? "Moved to Trash" : "Permanently Erased")
                         .font(.subheadline.weight(.semibold))
-                    Text("\(result.succeededURLs.count) items • \(ByteFormatting.string(from: result.freedBytes)) freed\(result.failures.isEmpty ? "" : " • \(result.failures.count) failed")")
+                    Text("\(result.succeededURLs.count) \(result.succeededURLs.count == 1 ? "item" : "items") • \(ByteFormatting.string(from: result.freedBytes)) freed\(result.failures.isEmpty ? "" : " • \(result.failures.count) failed")")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+
+                    if !result.failures.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(result.failures.prefix(Self.maxListedFailures)) { failure in
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(failure.url.lastPathComponent)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(failure.reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                }
+                                .help(failure.url.path)
+                            }
+                            if result.failures.count > Self.maxListedFailures {
+                                Text("and \(result.failures.count - Self.maxListedFailures) more")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .textSelection(.enabled)
+                    }
                 }
 
                 Button(action: onDismiss) {
@@ -355,8 +368,10 @@ private struct CleanupToastView: View {
                 .buttonStyle(.plain)
             }
         }
-        .frame(maxWidth: 380)
+        .frame(maxWidth: 420)
     }
+
+    private static let maxListedFailures = 4
 }
 
 /// Guided modal helping users add locally-built `GoClean.app` into macOS Full Disk Access.
@@ -449,5 +464,55 @@ private struct FullDiskAccessGuideSheet: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// One sidebar entry. Rows with `onRescan` show a rescan button in place of their badge on hover.
+private struct SidebarRow: View {
+    let section: SidebarSection
+    let accent: Color
+    let isBusy: Bool
+    let badgeBytes: UInt64
+    let rescanHelp: String
+    let onRescan: (() -> Void)?
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: section.systemImage)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 20)
+
+            Text(section.rawValue)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if isHovered, let onRescan {
+                Button(action: onRescan) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(rescanHelp)
+            } else if badgeBytes > 0 {
+                Text(ByteFormatting.string(from: badgeBytes))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 }

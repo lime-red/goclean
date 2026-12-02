@@ -1,0 +1,52 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test & package GoClean.app
+    # GitHub's macOS runners ship with full Xcode, which this project needs
+    # (XCTest for the tests, SwiftUI macro plugins for the app).
+    runs-on: macos-26
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal app bundle (arm64 + x86_64, ad-hoc signed)
+        env:
+          UNIVERSAL: "1"
+          APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '1.0.0' }}
+          APP_BUILD: ${{ github.run_number }}
+        run: ./scripts/bundle_app.sh
+
+      # upload-artifact does not preserve symlinks or executable bits inside a
+      # .app bundle, so zip it with ditto first (the same way Finder does).
+      - name: Zip app bundle
+        run: ditto -c -k --sequesterRsrc --keepParent build/GoClean.app build/GoClean.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoClean-${{ github.sha }}
+          path: build/GoClean.zip
+          if-no-files-found: error
