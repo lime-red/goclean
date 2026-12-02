@@ -197,7 +197,7 @@ final class MountBoundaryTests: XCTestCase {
         let oneDrive = cloud.appendingPathComponent("OneDrive").standardizedFileURL.path
 
         var final: ScanProgress?
-        let scan = ConcurrentScanEngine().scan(
+        let scan = ConcurrentScanEngine(cloudMarker: { _ in .present("com.example.fileprovider/x") }).scan(
             url: dir,
             options: ScanOptions(includedLocations: [oneDrive]),
             selection: LocationSelection([dropbox])
@@ -219,6 +219,25 @@ final class MountBoundaryTests: XCTestCase {
         let dropbox = CloudStorageFolder(path: "/Users/me/Library/CloudStorage/Dropbox")
         XCTAssertEqual(dropbox.providerName, "Dropbox")
         XCTAssertNil(dropbox.accountName)
+    }
+
+    func testPlainFolderInCloudStorageIsScannedLikeAnyFolder() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GoCleanPlainFolderTests-\(UUID().uuidString)", isDirectory: true)
+        let plain = dir.appendingPathComponent("Library/CloudStorage/z0r", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: plain.appendingPathComponent("file.bin"))
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // The real marker reader: a folder made here has no File Provider marker.
+        var final: ScanProgress?
+        for try await progress in ConcurrentScanEngine().scan(url: dir, options: ScanOptions()) where progress.isComplete {
+            final = progress
+        }
+        let root = try XCTUnwrap(try XCTUnwrap(final).rootNode)
+        XCTAssertEqual(root.fileCount, 1)
+        XCTAssertNil(root.descendant(atPath: plain.standardizedFileURL.path)?.unscannedMount)
+        XCTAssertEqual(final?.skippedMounts.count, 0)
     }
 
     func testCloudStorageFolderStatusFromItsMarker() {

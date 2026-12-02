@@ -337,12 +337,21 @@ public struct MountBoundary: Sendable {
     public let options: ScanOptions
     /// When set, replaces `options.includedLocations` with a selection that can change mid-scan.
     public let selection: LocationSelection?
+    /// Reads a folder's File Provider marker; tests replace it, since real markers can't be set.
+    public let cloudMarker: @Sendable (String) -> CloudStorageFolder.Marker
 
-    public init(table: MountTable, rootDevices: Set<dev_t>, options: ScanOptions, selection: LocationSelection? = nil) {
+    public init(
+        table: MountTable,
+        rootDevices: Set<dev_t>,
+        options: ScanOptions,
+        selection: LocationSelection? = nil,
+        cloudMarker: @escaping @Sendable (String) -> CloudStorageFolder.Marker = CloudStorageFolder.marker(atPath:)
+    ) {
         self.table = table
         self.rootDevices = rootDevices
         self.options = options
         self.selection = selection
+        self.cloudMarker = cloudMarker
     }
 
     /// Builds the boundary for a scan rooted at `rootPath`, reading the live mount table.
@@ -350,7 +359,8 @@ public struct MountBoundary: Sendable {
         rootPath: String,
         isSystemRoot: Bool,
         options: ScanOptions,
-        selection: LocationSelection? = nil
+        selection: LocationSelection? = nil,
+        cloudMarker: @escaping @Sendable (String) -> CloudStorageFolder.Marker = CloudStorageFolder.marker(atPath:)
     ) -> MountBoundary {
         var devices = Set<dev_t>()
         var st = stat()
@@ -360,7 +370,13 @@ public struct MountBoundary: Sendable {
         if isSystemRoot, stat("/System/Volumes/Data", &st) == 0 {
             devices.insert(st.st_dev)
         }
-        return MountBoundary(table: MountTable.current(), rootDevices: devices, options: options, selection: selection)
+        return MountBoundary(
+            table: MountTable.current(),
+            rootDevices: devices,
+            options: options,
+            selection: selection,
+            cloudMarker: cloudMarker
+        )
     }
 
     /// Classifies a mounted filesystem. An unknown filesystem is treated as network, the slow case.
@@ -410,7 +426,7 @@ public struct MountBoundary: Sendable {
         mountInfo: () -> MountInfo? = { nil }
     ) -> Decision {
         if isSameFilesystem(device, parentDevice) {
-            if Self.isCloudStorageFolder(path: path), !crosses(into: .cloudStorage, path: path) {
+            if isProviderFolder(path: path), !crosses(into: .cloudStorage, path: path) {
                 return .skip(.cloudStorage, fsType: nil)
             }
             return .descend
@@ -423,6 +439,13 @@ public struct MountBoundary: Sendable {
     public static func isCloudStorageFolder(path: String) -> Bool {
         let parent = (path as NSString).deletingLastPathComponent
         return parent.hasSuffix("/Library/CloudStorage")
+    }
+
+    /// A cloud storage folder the scan treats as a cloud location: one in `Library/CloudStorage`
+    /// unless it has no File Provider marker at all, which makes it a plain folder someone made
+    /// there, scanned like any other. An unreadable marker still counts as a provider.
+    public func isProviderFolder(path: String) -> Bool {
+        Self.isCloudStorageFolder(path: path) && cloudMarker(path) != .absent
     }
 
     /// The cloud storage folders of the user whose home folder is `home`, as Finder lists them under

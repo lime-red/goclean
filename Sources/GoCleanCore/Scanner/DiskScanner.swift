@@ -62,7 +62,14 @@ public final class ConcurrentScanEngine: Sendable {
         "/System/Volumes"
     ]
 
-    public init() {}
+    /// Reads a folder's File Provider marker; tests replace it, since real markers can't be set.
+    private let cloudMarker: @Sendable (String) -> CloudStorageFolder.Marker
+
+    public init(
+        cloudMarker: @escaping @Sendable (String) -> CloudStorageFolder.Marker = CloudStorageFolder.marker(atPath:)
+    ) {
+        self.cloudMarker = cloudMarker
+    }
 
     /// The startup disk's name as Finder shows it, e.g. "Macintosh HD" unless the user renamed it.
     /// Read each time, so a rename while the app runs is picked up.
@@ -203,6 +210,7 @@ public final class ConcurrentScanEngine: Sendable {
         maxConcurrency: Int = max(4, ProcessInfo.processInfo.activeProcessorCount)
     ) -> AsyncThrowingStream<ScanProgress, Error> {
         let standardized = targetURL.standardizedFileURL
+        let cloudMarker = self.cloudMarker
         return AsyncThrowingStream { continuation in
             let task = Task.detached(priority: .userInitiated) {
                 let startTime = Date()
@@ -212,7 +220,8 @@ public final class ConcurrentScanEngine: Sendable {
                     rootPath: standardized.path,
                     isSystemRoot: isSystemRoot,
                     options: options,
-                    selection: selection
+                    selection: selection,
+                    cloudMarker: cloudMarker
                 )
                 var rootStat = stat()
                 let rootDevice: dev_t = stat(standardized.path, &rootStat) == 0
@@ -592,7 +601,7 @@ public final class ConcurrentScanEngine: Sendable {
     /// The location a folder the scan descends into starts, if it is a cloud storage folder or
     /// another filesystem's mount point.
     private static func crossing(path: String, device: dev_t, parentDevice: dev_t, boundary: MountBoundary) -> Crossing? {
-        if MountBoundary.isCloudStorageFolder(path: path) {
+        if boundary.isProviderFolder(path: path) {
             return Crossing(path: path, kind: .cloudStorage, fsType: nil)
         }
         guard !boundary.isSameFilesystem(device, parentDevice) else { return nil }
