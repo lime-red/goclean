@@ -66,7 +66,9 @@ public struct DevCacheAnalyzer: Sendable {
             ("Library/Developer/Xcode/DerivedData", "Xcode DerivedData", .xcodeAndSwift, .high, "Intermediate Xcode build products and indexes; fully regenerable."),
             ("Library/Developer/CoreSimulator/Caches", "CoreSimulator Caches", .xcodeAndSwift, .high, "iOS/watchOS Simulator runtime caches."),
             ("Library/Caches/org.swift.swiftpm", "SwiftPM Cache", .xcodeAndSwift, .high, "Swift Package Manager downloaded repository cache."),
-            ("Library/Caches/com.apple.dt.Xcode", "Xcode Internal Cache", .xcodeAndSwift, .high, "Xcode temporary cache data.")
+            ("Library/Caches/com.apple.dt.Xcode", "Xcode Internal Cache", .xcodeAndSwift, .high, "Xcode temporary cache data."),
+            ("Library/Caches/JetBrains", "JetBrains IDE Caches", .appCaches, .high, "IntelliJ, PyCharm, WebStorm and other JetBrains IDE caches; regenerated when the IDE next opens."),
+            ("Library/Logs/JetBrains", "JetBrains IDE Logs", .appCaches, .medium, "JetBrains IDE logs and diagnostic archives; remove them unless you are investigating an IDE problem.")
         ]
 
         for spec in knownCaches {
@@ -90,7 +92,7 @@ public struct DevCacheAnalyzer: Sendable {
 
         // Scan individual app caches inside ~/Library/Caches (excluding already-listed specific ones)
         let libraryCaches = home.appendingPathComponent("Library/Caches")
-        let alreadyHandled: Set<String> = ["Homebrew", "Yarn", "pip", "CocoaPods", "org.swift.swiftpm", "com.apple.dt.Xcode"]
+        let alreadyHandled: Set<String> = ["Homebrew", "Yarn", "pip", "CocoaPods", "org.swift.swiftpm", "com.apple.dt.Xcode", "JetBrains"]
         if let entries = try? fm.contentsOfDirectory(
             at: libraryCaches,
             includingPropertiesForKeys: [.isDirectoryKey],

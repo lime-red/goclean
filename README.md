@@ -1,7 +1,9 @@
 <div align="center">
   <img src="docs/logo.png" alt="GoClean Logo" width="120" height="120" />
   <h1>GoClean</h1>
-  <p><strong>Native Swift 6 Disk Analyzer, Smart Cleanup Utility & Deep Uninstaller for macOS</strong></p>
+  <p><strong>Open-source CleanMyMac alternative that shows you exactly what each gigabyte is, and how safe it is to delete.</strong></p>
+  <p>Native Swift 6 disk analyzer, smart cleanup utility and deep uninstaller for macOS.</p>
+  <p><code>brew install --cask codzze/tap/goclean</code></p>
 
   <p>
     <img src="https://img.shields.io/badge/macOS-15.0%2B-0EA5E9?style=flat-square&logo=apple&logoColor=white" alt="macOS 15+" />
@@ -111,6 +113,14 @@ xcode-select -p   # should print /Applications/Xcode.app/Contents/Developer
 > [!TIP]
 > Short on disk space (Xcode needs well over 10 GB)? Skip the local build and download a prebuilt app instead. See
 > [Prebuilt App from CI](#prebuilt-app-from-ci) below.
+
+### Install (under two minutes)
+
+```bash
+brew install --cask codzze/tap/goclean
+```
+
+Or download `GoClean-*-macOS.zip` from [Releases](https://github.com/codzze/goclean/releases/latest). The build is universal (Apple Silicon and Intel) but not notarized: right-click the app and choose **Open** on first launch.
 
 ### Build, Test & Launch
 

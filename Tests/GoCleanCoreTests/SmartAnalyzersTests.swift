@@ -110,6 +110,37 @@ final class SmartAnalyzersTests: XCTestCase {
         XCTAssertFalse(paths.contains(unrelatedTarget.standardizedFileURL.path))
     }
 
+    func testDevCacheAnalyzerDetectsJetBrainsCachesAndLogs() async throws {
+        let fm = FileManager.default
+        let cache = fakeHome.appendingPathComponent("Library/Caches/JetBrains", isDirectory: true)
+        let logs = fakeHome.appendingPathComponent("Library/Logs/JetBrains", isDirectory: true)
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 32_768).write(
+            to: cache.appendingPathComponent("intellij-index.bin")
+        )
+        try Data(repeating: 0x42, count: 32_768).write(
+            to: logs.appendingPathComponent("idea.log")
+        )
+
+        let analyzer = DevCacheAnalyzer(homeDirectory: fakeHome, customProjectRoots: [])
+        let items = await analyzer.analyze()
+
+        let cacheItem = try XCTUnwrap(items.first { $0.url == cache })
+        XCTAssertEqual(cacheItem.displayName, "JetBrains IDE Caches")
+        XCTAssertEqual(cacheItem.confidence, .high)
+        XCTAssertEqual(cacheItem.tag, DevCacheCategory.appCaches.rawValue)
+
+        let logItem = try XCTUnwrap(items.first { $0.url == logs })
+        XCTAssertEqual(logItem.displayName, "JetBrains IDE Logs")
+        XCTAssertEqual(logItem.confidence, .medium)
+        XCTAssertEqual(logItem.tag, DevCacheCategory.appCaches.rawValue)
+
+        let safetyGuard = SafetyGuard(homeDirectory: fakeHome)
+        XCTAssertEqual(safetyGuard.validate(url: cache), .allowed)
+        XCTAssertEqual(safetyGuard.validate(url: logs), .allowed)
+    }
+
     func testDumpAndLargeMediaAnalyzers() async throws {
         let fm = FileManager.default
         let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
