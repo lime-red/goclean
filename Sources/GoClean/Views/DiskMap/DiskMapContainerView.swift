@@ -5,6 +5,10 @@ import SwiftUI
 /// (Orbital Map / Treemap / Tree List), live scan progress bar, and bidirectional file inspector.
 public struct DiskMapContainerView: View {
     @Bindable public var viewModel: AppViewModel
+    /// The folder whose list is expanded past the first `listRowLimit` rows. Keyed by URL because
+    /// a running scan replaces the root node, and its ID, on every progress update.
+    @State private var expandedListURL: URL?
+    private static let listRowLimit = 250
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -175,7 +179,9 @@ public struct DiskMapContainerView: View {
 
             ScrollView {
                 LazyVStack(spacing: 4) {
-                    ForEach(Array(zoomNode.children.prefix(250).enumerated()), id: \.element.id) { idx, child in
+                    let entryCount = zoomNode.children.count
+                    let rowLimit = expandedListURL == zoomNode.url ? entryCount : Self.listRowLimit
+                    ForEach(Array(zoomNode.children.prefix(rowLimit).enumerated()), id: \.element.id) { idx, child in
                         FileInspectorRow(
                             node: child,
                             parentTotal: max(1, zoomNode.physicalSize),
@@ -204,6 +210,25 @@ public struct DiskMapContainerView: View {
                                 viewModel.hoveredNodeID = nil
                             }
                         }
+                    }
+                    if entryCount > rowLimit {
+                        Button {
+                            expandedListURL = zoomNode.url
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("Show \((entryCount - rowLimit).formatted()) more")
+                                    .font(.caption.weight(.semibold))
+                                Text("The smaller items in this folder")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 4)
                     }
                 }
                 .padding(10)
