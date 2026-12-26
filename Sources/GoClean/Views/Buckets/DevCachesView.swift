@@ -27,7 +27,7 @@ public struct DevCachesView: View {
     }
 
     private var filteredBytes: UInt64 {
-        filteredItems.reduce(0) { $0 &+ $1.size }
+        viewModel.bulkSelectable(filteredItems).reduce(0) { $0 &+ $1.size }
     }
 
     public var body: some View {
@@ -43,7 +43,7 @@ public struct DevCachesView: View {
                 onScan: { Task { await viewModel.scanDevCaches() } },
                 extraActionTitle: "Collect Filtered (\(ByteFormatting.string(from: filteredBytes)))",
                 onExtraAction: {
-                    viewModel.stageItems(filteredItems)
+                    viewModel.stageItems(viewModel.bulkSelectable(filteredItems))
                 }
             )
 

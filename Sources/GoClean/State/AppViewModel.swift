@@ -256,8 +256,14 @@ public final class AppViewModel {
     public var totalDuplicateWastedBytes: UInt64 { duplicateGroups.reduce(0) { $0 &+ $1.wastedSize } }
     public var totalStagedBytes: UInt64 { stagedItems.reduce(0) { $0 &+ $1.size } }
 
+    /// What a button that takes several items at once may stage out of `items`.
+    public func bulkSelectable(_ items: [CleanupItem]) -> [CleanupItem] {
+        OrphanAppGroup.excludingUnknown(items, in: orphanGroups)
+    }
+
     public var totalReclaimableSmartBytes: UInt64 {
-        likelyOrphanBytes &+ totalDevCacheBytes &+ totalDumpJunkBytes &+ totalDuplicateWastedBytes
+        likelyOrphanBytes &+ totalDuplicateWastedBytes &+
+            bulkSelectable(devCacheItems + dumpJunkItems).reduce(0) { $0 &+ $1.size }
     }
 
     public func sidebarBadgeBytes(for section: SidebarSection) -> UInt64 {

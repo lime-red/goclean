@@ -141,6 +141,13 @@ public struct OrphanAppGroup: Identifiable, Hashable, Sendable {
         status == .likelyOrphaned ? items : []
     }
 
+    /// Leaves out of `items` what the orphan search called Unknown. Other lists can hold the same
+    /// folder, such as one in `~/Library/Caches`, and mustn't take it in bulk either.
+    public static func excludingUnknown(_ items: [CleanupItem], in groups: [OrphanAppGroup]) -> [CleanupItem] {
+        let unknown = Set(groups.lazy.filter { $0.status == .unknown }.flatMap(\.items).map(\.id))
+        return items.filter { !unknown.contains($0.id) }
+    }
+
     public init(
         id: String,
         appName: String,

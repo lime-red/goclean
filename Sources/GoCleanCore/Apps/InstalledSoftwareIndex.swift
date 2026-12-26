@@ -70,6 +70,9 @@ public struct InstalledSoftwareIndex: Sendable {
     private var teamIDs: Set<String> = []
     /// Names, and words from the names, of installed apps and tools.
     private var nameTokens: Set<String> = []
+    /// Names of the helpers, extensions and frameworks inside apps. Many are common words, such as
+    /// "Core", so they only count when they match a whole name.
+    private var partNames: Set<String> = []
     /// Names of running programs, which only count when they match exactly.
     private var runningNames: Set<String> = []
     /// Names of macOS's own programs and frameworks.
@@ -100,6 +103,7 @@ public struct InstalledSoftwareIndex: Sendable {
         for path in sources.runningExecutables() {
             addRunningProgram(at: path)
         }
+        partNames.remove("")
         runningNames.remove("")
         systemNames.remove("")
     }
@@ -111,7 +115,7 @@ public struct InstalledSoftwareIndex: Sendable {
     public func isInUse(bundleID raw: String) -> Bool {
         let (id, team) = Self.canonicalBundleID(raw)
         if let team, teamIDs.contains(team) { return true }
-        if bundleIDs.contains(id) { return true }
+        if bundleIDs.contains(id) || isExactName(raw) { return true }
         if bundleIDs.contains(where: { id.hasPrefix($0 + ".") || $0.hasPrefix(id + ".") }) { return true }
         if let vendor = Self.vendorPrefix(of: id), vendorPrefixes.contains(vendor) { return true }
 
@@ -123,7 +127,7 @@ public struct InstalledSoftwareIndex: Sendable {
         // com.vendor.app.helper is in use when Launch Services knows com.vendor.app.
         if parts.count >= 2 {
             let original = Self.strippingContainerPrefixes(raw).id.split(separator: ".")
-            for count in stride(from: original.count, through: min(3, original.count), by: -1)
+            for count in stride(from: original.count, through: 2, by: -1)
             where isRegistered(original.prefix(count).joined(separator: ".")) {
                 return true
             }
@@ -135,9 +139,14 @@ public struct InstalledSoftwareIndex: Sendable {
     public func isInUse(name: String) -> Bool {
         let token = Self.normalized(name)
         guard !token.isEmpty else { return true }
-        if nameTokens.contains(token) || vendorNames.contains(token) || runningNames.contains(token) { return true }
+        if bundleIDs.contains(name.lowercased()) || isExactName(name) || vendorNames.contains(token) { return true }
         if nameTokens.contains(where: { $0.count >= 4 && (token.contains($0) || $0.contains(token)) }) { return true }
         return Self.words(in: name).contains { nameTokens.contains($0) }
+    }
+
+    private func isExactName(_ name: String) -> Bool {
+        let token = Self.normalized(name)
+        return nameTokens.contains(token) || partNames.contains(token) || runningNames.contains(token)
     }
 
     /// Whether `name` is Apple's: its bundle IDs and app groups, iCloud's folders, or the name of
@@ -146,10 +155,20 @@ public struct InstalledSoftwareIndex: Sendable {
         let lower = name.lowercased()
         let id = Self.strippingContainerPrefixes(name).id.lowercased()
         if id == "com.apple" || id.hasPrefix("com.apple.") || lower.contains(".com.apple.") { return true }
+        if id.hasPrefix("org.cups.") { return true } // printing
         if lower == "apple" || lower.hasPrefix("apple.") || lower.hasPrefix("icloud") { return true }
-        if ["clouddocs", "mobiledocuments", "cloudstorage"].contains(Self.normalized(name)) { return true }
+        if Self.appleFolderNames.contains(Self.normalized(name)) { return true }
         return systemNames.contains(Self.normalized(name))
     }
+
+    /// Folders macOS keeps in `~/Library` that are named after neither Apple nor a system program.
+    private static let appleFolderNames: Set<String> = [
+        "clouddocs", "mobiledocuments", "cloudstorage", "diagnosticreports", "crashreporter", "discrecording",
+        "addressbook", "callhistorydb", "callhistorytransactions", "familycircle", "gamekit", "geoservices",
+        "mobilesync", "passkit", "photossearch", "syncservices", "amsdatamigratortool", "animoji", "baseband",
+        "clipboardappicons", "diagnosticreportsfornewhardware", "energykit", "fsckhfs", "jetpackcache", "knowledge",
+        "privacypreservingmeasurement", "sesstorage", "tokenbucketratelimiter"
+    ]
 
     // MARK: - Names
 
@@ -214,9 +233,7 @@ public struct InstalledSoftwareIndex: Sendable {
         let wrapped = Self.contents(of: app.appendingPathComponent("Wrapper")).filter { $0.pathExtension == "app" }
         for bundle in [app] + wrapped {
             guard let info = Self.infoPlist(of: bundle) else { continue }
-            for key in ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"] {
-                addName(info[key] as? String)
-            }
+            for key in Self.nameKeys { addName(info[key] as? String) }
             guard let id = (info["CFBundleIdentifier"] as? String)?.lowercased() else { continue }
             bundleIDs.insert(id)
             let parts = id.split(separator: ".").map(String.init)
@@ -237,6 +254,7 @@ public struct InstalledSoftwareIndex: Sendable {
         }
     }
 
+    private static let nameKeys = ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"]
     private static let nestedBundleExtensions: Set<String> = [
         "app", "appex", "xpc", "framework", "systemextension", "plugin", "bundle", "prefpane"
     ]
@@ -256,8 +274,11 @@ public struct InstalledSoftwareIndex: Sendable {
                 }
                 let isBundle = Self.nestedBundleExtensions.contains(item.pathExtension.lowercased())
                 if isBundle {
-                    if let id = Self.infoPlist(of: item)?["CFBundleIdentifier"] as? String {
-                        bundleIDs.insert(id.lowercased())
+                    let info = Self.infoPlist(of: item)
+                    if let id = info?["CFBundleIdentifier"] as? String { bundleIDs.insert(id.lowercased()) }
+                    let names = Self.nameKeys.compactMap { info?[$0] as? String }
+                    for name in names + [item.deletingPathExtension().lastPathComponent] {
+                        partNames.insert(Self.normalized(name))
                     }
                     if ["app", "appex"].contains(item.pathExtension.lowercased()) { addSigningInfo(of: item) }
                 }
@@ -304,17 +325,15 @@ public struct InstalledSoftwareIndex: Sendable {
         if let label = job["Label"] as? String { bundleIDs.insert(label.lowercased()) }
     }
 
-    /// Whether a launchd job can still run. A job that starts a shell or another system tool is
-    /// judged by the files it passes to it.
+    /// Whether a launchd job can still run. A shell given one path and nothing else runs that
+    /// script; what any other argument means isn't known, so it isn't held against the job.
     static func programExists(program: String?, arguments: [String]) -> Bool {
         let fm = FileManager.default
         guard let executable = program ?? arguments.first, executable.hasPrefix("/") else { return true }
         guard fm.fileExists(atPath: executable) else { return false }
-        let isSystemTool = ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/"]
-            .contains { executable.hasPrefix($0) }
-        guard isSystemTool else { return true }
-        let paths = arguments.dropFirst().filter { $0.hasPrefix("/") }
-        return paths.isEmpty || paths.contains { fm.fileExists(atPath: $0) }
+        guard ["/bin/sh", "/bin/bash", "/bin/zsh"].contains(executable),
+              arguments.count == 2, arguments[1].hasPrefix("/") else { return true }
+        return fm.fileExists(atPath: arguments[1])
     }
 
     private mutating func addRunningProgram(at path: String) {

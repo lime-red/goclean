@@ -96,6 +96,13 @@ public struct OrphanAppAnalyzer: Sendable {
                 }
             }
 
+            // The data of an orphan's helpers (com.vendor.app.ShipIt) goes with the orphan itself.
+            for key in groups.keys.sorted(by: { $0.count > $1.count }) {
+                guard let parent = groups.keys.first(where: { key.hasPrefix($0 + ".") }),
+                      let helper = groups.removeValue(forKey: key) else { continue }
+                groups[parent]?.items += helper.items
+            }
+
             return groups.map { key, value in
                 OrphanAppGroup(
                     id: key,
@@ -132,7 +139,15 @@ public struct OrphanAppAnalyzer: Sendable {
         return metadata?["MCMMetadataIdentifier"] as? String
     }
 
-    private static let fileSuffixes = [".savedstate", ".plist", ".lssharedfilelist", ".binarycookies"]
+    private static let fileSuffixes = [".savedstate", ".plist", ".lssharedfilelist", ".binarycookies", ".log"]
+
+    /// Makers of code that many apps carry inside them (image caches, crash reporters, analytics).
+    /// It names its folders after itself, so nothing tells which app one belongs to.
+    private static let sharedLibraryVendors: Set<String> = [
+        "com.alamofire", "com.amplitude", "com.bugsnag", "com.crashlytics", "com.datadoghq", "com.firebase",
+        "com.hackemist", "com.launchdarkly", "com.mixpanel", "com.onevcat", "com.plausiblelabs", "com.posthog",
+        "com.revenuecat", "com.segment", "io.sentry", "org.sparkle-project"
+    ]
 
     /// Nil when the entry is Apple's, or belongs to something installed.
     private static func evaluateCandidate(name: String, index: InstalledSoftwareIndex) -> Candidate? {
@@ -148,15 +163,24 @@ public struct OrphanAppAnalyzer: Sendable {
         let parts = cleaned.components(separatedBy: CharacterSet.alphanumerics.inverted)
         if parts.contains(where: { $0.count >= 3 && protectedIdentifiers.contains($0.lowercased()) }) { return nil }
 
-        if cleaned.contains("."), index.isInUse(bundleID: cleaned) { return nil }
+        if index.isInUse(bundleID: cleaned) { return nil }
 
         let (bundleID, _) = InstalledSoftwareIndex.strippingContainerPrefixes(cleaned)
         if isClearBundleID(bundleID) {
             let components = bundleID.split(separator: ".").map(String.init)
-            let product = components.dropFirst(2).first ?? bundleID
             let vendor = InstalledSoftwareIndex.vendorPrefix(of: bundleID) ?? bundleID
+            if sharedLibraryVendors.contains(vendor) {
+                return Candidate(
+                    groupKey: bundleID.lowercased(),
+                    displayName: bundleID,
+                    bundleID: bundleID,
+                    status: .unknown,
+                    reason: "Made by code from '\(vendor)' that many apps carry inside them, so it may be in use."
+                )
+            }
+            let product = components.dropFirst(vendor.split(separator: ".").count).first ?? components.last ?? bundleID
             return Candidate(
-                groupKey: components.prefix(3).joined(separator: ".").lowercased(),
+                groupKey: bundleID.lowercased(),
                 displayName: product
                     .replacingOccurrences(of: "-", with: " ")
                     .replacingOccurrences(of: "_", with: " ")

@@ -32,6 +32,11 @@ final class OrphanMatchingTests: XCTestCase {
         }
         try data("Preferences/group.com.apple.reminders.plist")
         try data("Containers/com.apple.Notes")
+        try data("Logs/DiagnosticReports")
+        try data("Logs/DiscRecording.log")
+        try data("Logs/fsck_hfs.log")
+        try data("Caches/EnergyKit")
+        try data("Preferences/org.cups.PrintingPrefs.plist")
         try data("Group Containers/group.com.apple.notes")
         let system = base.appendingPathComponent("libexec", isDirectory: true)
         try file(system.appendingPathComponent("icloudmailagent"))
@@ -56,6 +61,8 @@ final class OrphanMatchingTests: XCTestCase {
         try data("Caches/net.menuthing.agent")
         try data("Containers/org.sharekit.ext")
         try data("Caches/io.corekit.lib")
+        try data("Application Support/Menu")
+        try data("Application Support/Share")
 
         let names = await listed()
         XCTAssertEqual(names, [:])
@@ -95,7 +102,9 @@ final class OrphanMatchingTests: XCTestCase {
         try data("Caches/com.faraway.game.helper")
         try data("Caches/com.gone.game")
 
-        let names = await listed(isRegistered: { $0 == "com.faraway.game" })
+        try data("Caches/net.shortid.helper")
+
+        let names = await listed(isRegistered: { ["com.faraway.game", "net.shortid"].contains($0) })
         XCTAssertEqual(names, ["com.gone.game": .likelyOrphaned])
     }
 
@@ -103,8 +112,9 @@ final class OrphanMatchingTests: XCTestCase {
         let app = try bundle(base.appendingPathComponent("Elsewhere/Rover.app"), id: "com.roverco.rover")
         try data("Application Support/syncthingy")
         try data("Application Support/com.roverco.rover")
+        try data("Application Support/com.firvale.syncd")
 
-        let running = ["/opt/tools/syncthingy", app.path + "/Contents/MacOS/Rover"]
+        let running = ["/opt/tools/syncthingy", "/opt/tools/com.firvale.syncd", app.path + "/Contents/MacOS/Rover"]
         let names = await listed(running: { running })
         XCTAssertEqual(names, [:])
     }
@@ -116,7 +126,11 @@ final class OrphanMatchingTests: XCTestCase {
         try agent("com.shelljob.run", arguments: ["/bin/sh", program.path])
         try agent("com.deadjob.sync", arguments: ["/Applications/Dead.app/Contents/MacOS/sync"])
         try agent("com.deadshell.run", arguments: ["/bin/sh", "/nowhere/run.sh"])
-        for id in ["com.livejob.backup", "com.shelljob.run", "com.deadjob.sync", "com.deadshell.run"] {
+        try agent("com.makesdir.seed", arguments: ["/bin/mkdir", "-p", "/nowhere/state"])
+        try agent("com.manyargs.run", arguments: ["/bin/sh", "/nowhere/run.sh", "--log"])
+        try agent("plainlabel", arguments: [program.path])
+        for id in ["com.livejob.backup", "com.shelljob.run", "com.deadjob.sync", "com.deadshell.run",
+                   "com.makesdir.seed", "com.manyargs.run", "plainlabel"] {
             try data("Application Support/\(id)")
         }
 
@@ -152,6 +166,43 @@ final class OrphanMatchingTests: XCTestCase {
 
         // Neither is presented as safe to delete.
         XCTAssertFalse(groups.flatMap(\.items).contains { $0.confidence == .high })
+    }
+
+    func testEachOrphanIsItsOwnGroupTogetherWithItsHelpers() async throws {
+        try data("Application Support/io.github.bob.editor")
+        try data("Caches/io.github.bob.editor")
+        try data("Caches/io.github.bob.editor.ShipIt")
+        try data("Application Support/io.github.bob.player")
+        try data("Application Support/com.gonevendor.suite.one")
+        try data("Application Support/com.gonevendor.suite.two")
+
+        let groups = await analyze()
+        let counts = Dictionary(uniqueKeysWithValues: groups.map { ($0.bundleHint ?? "", $0.items.count) })
+        XCTAssertEqual(counts, [
+            "io.github.bob.editor": 3, "io.github.bob.player": 1,
+            "com.gonevendor.suite.one": 1, "com.gonevendor.suite.two": 1
+        ])
+        XCTAssertEqual(groups.first { $0.bundleHint == "io.github.bob.editor" }?.appName, "Editor")
+    }
+
+    func testUnknownDataIsLeftOutOfOtherListsBulkActions() async throws {
+        try data("Caches/Zanzibar")
+        try data("Caches/com.ghostcorp.widget")
+        let groups = await analyze()
+        // Other lists make their own items for the same folders.
+        let others = groups.flatMap(\.items).map {
+            CleanupItem(url: $0.url, size: $0.size, bucket: .devAndAppCaches, confidence: .high)
+        }
+        XCTAssertEqual(others.count, 2)
+        let allowed = OrphanAppGroup.excludingUnknown(others, in: groups)
+        XCTAssertEqual(allowed.map(\.displayName), ["com.ghostcorp.widget"])
+    }
+
+    func testFolderOfALibraryManyAppsShareIsUnknown() async throws {
+        try data("Caches/com.hackemist.SDImageCache")
+        try data("Preferences/com.segment.storage.abc123.plist")
+        let names = await listed()
+        XCTAssertEqual(names, ["com.hackemist.SDImageCache": .unknown, "com.segment.storage.abc123": .unknown])
     }
 
     func testContainerNamedWithAUUIDIsJudgedByItsBundleID() async throws {
@@ -193,7 +244,8 @@ final class OrphanMatchingTests: XCTestCase {
 
         for item in groups.flatMap(\.items) {
             let name = item.displayName.lowercased()
-            XCTAssertFalse(name.contains("com.apple") || name.contains("icloud") || name == "clouddocs", item.id)
+            XCTAssertFalse(name.contains("com.apple") || name.contains("icloud"), item.id)
+            XCTAssertFalse(["clouddocs", "diagnosticreports", "mobilesync"].contains(name), item.id)
         }
     }
 

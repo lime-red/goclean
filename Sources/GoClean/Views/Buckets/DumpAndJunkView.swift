@@ -31,7 +31,7 @@ public struct DumpAndJunkView: View {
                 extraActionTitle: "Collect Safe Items",
                 onExtraAction: {
                     let safe = filteredItems.filter { $0.confidence == .high }
-                    viewModel.stageItems(safe)
+                    viewModel.stageItems(viewModel.bulkSelectable(safe))
                 }
             )
 
