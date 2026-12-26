@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// High-level feature buckets in the GoClean sidebar.
@@ -235,44 +236,89 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Every duplicate copy that scans have found since the app was opened. A later scan of another
+/// folder lists other files, but the copies found earlier can still be in the Collector.
+public struct KnownCopies: Sendable {
+    private struct Copy: Sendable {
+        let sha256: String
+        let file: DuplicateFileEntry
+    }
+    private var copies: [String: Copy] = [:]
+
+    public init() {}
+
+    public mutating func add(_ groups: [DuplicateGroup]) {
+        for group in groups {
+            for file in group.files { copies[file.id] = Copy(sha256: group.sha256, file: file) }
+        }
+    }
+
+    public mutating func forget(where isGone: (String) -> Bool) {
+        copies = copies.filter { !isGone($0.key) }
+    }
+
+    /// The paths that no longer hold the file that was found there. Reads the disk.
+    public func missingOrChanged() -> Set<String> {
+        Set(copies.values.lazy.map(\.file).filter { file in
+            var info = stat()
+            guard lstat(file.url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return true }
+            guard UInt64(max(0, info.st_size)) == file.size else { return true }
+            guard let modified = file.modificationDate else { return false }
+            return info.st_mtimespec.tv_sec != Int(modified.timeIntervalSince1970)
+        }.map(\.id))
+    }
+
+    /// One copy of each file that has no copy left outside `collectedPaths`.
+    func filesWithoutACopy(outside collectedPaths: Set<String>) -> [DuplicateFileEntry] {
+        var collected: [String: DuplicateFileEntry] = [:]
+        var kept: Set<String> = []
+        for (path, copy) in copies {
+            if !collectedPaths.covers(path) {
+                kept.insert(copy.sha256)
+            } else if collected[copy.sha256].map({ path < $0.id }) ?? true {
+                collected[copy.sha256] = copy.file
+            }
+        }
+        return collected.filter { !kept.contains($0.key) }.values
+            .sorted { ($0.fileName, $0.id) < ($1.fileName, $1.id) }
+    }
+}
+
 /// Says which files would have no copy left once everything in the Collector is deleted.
 /// Collecting every copy can be deliberate, so this warns and never stops anyone.
 public struct LastCopyWarning: Equatable, Sendable {
-    /// One name for each group of duplicates that is collected as a whole.
-    public let fileNames: [String]
+    /// One copy of each file that would be gone.
+    public let files: [DuplicateFileEntry]
 
-    /// Nil when every group in `groups` keeps a copy outside `collectedPaths`.
-    public init?(groups: [DuplicateGroup], collectedPaths: Set<String>) {
+    /// Nil when every known file keeps a copy outside `collectedPaths`.
+    public init?(copies: KnownCopies, collectedPaths: Set<String>) {
         guard !collectedPaths.isEmpty else { return nil }
-        fileNames = groups
-            .filter { group in !group.files.isEmpty && group.files.allSatisfy { collectedPaths.covers($0.id) } }
-            .map { $0.files[0].fileName }
-        if fileNames.isEmpty { return nil }
+        files = copies.filesWithoutACopy(outside: collectedPaths)
+        if files.isEmpty { return nil }
     }
 
     public var title: String {
-        fileNames.count == 1
-            ? "No copy will be left of “\(fileNames[0])”"
-            : "No copy will be left of \(fileNames.count) files"
-    }
-
-    /// The first few names, for when the title only has their number.
-    private var names: String {
-        let shown = fileNames.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
-        return fileNames.count > 3 ? "\(shown) and \(fileNames.count - 3) more" : shown
+        files.count == 1
+            ? "No copy will be left of “\(files[0].fileName)”"
+            : "No copy will be left of \(files.count) files"
     }
 
     public var detail: String {
         let reason = "Every copy found by Duplicate Files is in the Collector."
-        return fileNames.count == 1 ? reason : "\(names). \(reason)"
+        guard files.count > 1 else { return reason }
+        let names = files.prefix(3).map { "“\($0.fileName)”" }.joined(separator: ", ")
+        return files.count > 3 ? "\(names) and \(files.count - 3) more. \(reason)" : "\(names). \(reason)"
     }
 
     /// What a confirmation says before deleting in `mode`.
     public func confirmation(for mode: DeletionMode) -> String {
-        switch mode {
-        case .moveToTrash: "\(detail) You can put them back until you empty the Trash."
-        case .permanentErase: "\(detail) Permanent Erase skips the Trash and can't be undone."
+        let undo = switch mode {
+        case .moveToTrash: "You can put them back until you empty the Trash."
+        case .permanentErase: "Permanent Erase skips the Trash and can't be undone."
         }
+        // An alert has no room for a long list; the Collector has all of it.
+        let list = files.count > 3 ? " To see them all, cancel and click Show All above the Collector." : ""
+        return "\(detail) \(undo)\(list)"
     }
 }
 

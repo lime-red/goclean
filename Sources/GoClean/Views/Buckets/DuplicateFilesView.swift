@@ -230,7 +230,7 @@ public struct DuplicateFilesView: View {
                                     )
                             }
                             .buttonStyle(.plain)
-                            .help(isLastCopy ? "Stage the last copy: none will be left" : (isStaged ? "Unstage copy" : "Stage duplicate copy"))
+                            .help(isLastCopy ? "Stage the last copy in this group" : (isStaged ? "Unstage copy" : "Stage duplicate copy"))
                         }
                     }
                 }

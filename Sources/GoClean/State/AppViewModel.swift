@@ -183,7 +183,14 @@ public final class AppViewModel {
     public var largeMediaVideosOnly: Bool = true
     public var largeMediaIncludeSystemFiles: Bool = false
 
-    public var duplicateGroups: [DuplicateGroup] = []
+    public var duplicateGroups: [DuplicateGroup] = [] {
+        didSet {
+            knownCopies.add(duplicateGroups)
+            updateLastCopyWarning()
+        }
+    }
+    /// Outlives `duplicateGroups`, which only has the latest scan.
+    @ObservationIgnored private var knownCopies = KnownCopies()
     public var isScanningDuplicates: Bool = false
     public var hasScannedDuplicates: Bool = false
     public var duplicateMinSizeMB: Int = 1
@@ -197,7 +204,11 @@ public final class AppViewModel {
     public var hasScannedApps: Bool = false
 
     // MARK: - Collector Staging Tray State
-    public var stagedItems: [CleanupItem] = []
+    public var stagedItems: [CleanupItem] = [] {
+        didSet { updateLastCopyWarning() }
+    }
+    /// Set when emptying the Collector would leave no copy of a file that Duplicate Files has found.
+    public private(set) var lastCopyWarning: LastCopyWarning?
     public var isCollectorExpanded: Bool = false
     public var isExecutingCleanup: Bool = false
     public var lastCleanupResult: CleanupExecutionResult?
@@ -711,6 +722,12 @@ public final class AppViewModel {
                         }
                     }
                 )
+                // A copy that was deleted or changed elsewhere can't count as one that is left.
+                let known = self.knownCopies
+                let gone = await Task.detached { known.missingOrChanged() }.value
+                try Task.checkCancellation()
+                let collected = self.stagedPaths
+                self.knownCopies.forget { gone.contains($0) && !collected.covers($0) }
                 self.duplicateGroups = groups
                 self.hasScannedDuplicates = true
                 self.isScanningDuplicates = false
@@ -751,9 +768,9 @@ public final class AppViewModel {
 
     public var stagedPaths: Set<String> { Set(stagedItems.map(\.id)) }
 
-    /// Set when emptying the Collector would leave no copy of a file that Duplicate Files knows.
-    public var lastCopyWarning: LastCopyWarning? {
-        LastCopyWarning(groups: duplicateGroups, collectedPaths: stagedPaths)
+    private func updateLastCopyWarning() {
+        let warning = LastCopyWarning(copies: knownCopies, collectedPaths: stagedPaths)
+        if warning != lastCopyWarning { lastCopyWarning = warning }
     }
 
     public func isStaged(url: URL) -> Bool {
@@ -805,21 +822,22 @@ public final class AppViewModel {
     }
 
     public func stageItems(_ items: [CleanupItem]) {
-        var existingIDs = Set(stagedItems.map(\.id))
+        var staged = stagedItems
+        var existingIDs = stagedPaths
         var blockedReasons: [String] = []
 
         for item in items {
             if existingIDs.contains(item.id) { continue }
             switch safetyGuard.validate(url: item.url) {
             case .allowed:
-                stagedItems.append(item)
+                staged.append(item)
                 existingIDs.insert(item.id)
             case .blocked(let reason):
                 blockedReasons.append(reason)
             }
         }
 
-        stagedItems.sort { $0.size > $1.size }
+        stagedItems = staged.sorted { $0.size > $1.size }
 
         if let firstBlock = blockedReasons.first {
             alertMessage = "Protected path skipped: \(firstBlock)"
@@ -936,6 +954,7 @@ public final class AppViewModel {
         homeDotfolders.removeAll { wasDeleted($0.id) }
         dumpJunkItems.removeAll { wasDeleted($0.id) }
         largeMediaItems.removeAll { wasDeleted($0.id) }
+        knownCopies.forget(where: wasDeleted)
         // Smart Select must never keep a copy that is gone and collect the last one that isn't.
         duplicateGroups = duplicateGroups.compactMap { $0.removing(where: wasDeleted) }
     }

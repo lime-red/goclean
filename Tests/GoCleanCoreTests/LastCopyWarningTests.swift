@@ -9,18 +9,59 @@ final class LastCopyWarningTests: XCTestCase {
     }
 
     private func warning(_ groups: [[String]], collected: Set<String>) -> LastCopyWarning? {
-        LastCopyWarning(groups: groups.map(group), collectedPaths: collected)
+        var copies = KnownCopies()
+        copies.add(groups.map(group))
+        return LastCopyWarning(copies: copies, collectedPaths: collected)
+    }
+
+    func testEveryFileIsListedHoweverManyThereAre() {
+        let groups = (1...41).map { ["/a/\($0).mov", "/b/\($0).mov"] }
+        XCTAssertEqual(warning(groups, collected: ["/a", "/b"])?.files.count, 41)
+    }
+
+    func testCopiesFoundByDifferentScansCount() {
+        func scan(_ hash: String, _ paths: [String]) -> [DuplicateGroup] {
+            [DuplicateGroup(sha256: hash, fileSize: 1, files: group(paths).files)]
+        }
+        var copies = KnownCopies()
+        copies.add(scan("x", ["/a/1.mov", "/b/1.mov"]))
+        copies.add(scan("x", ["/c/1.mov", "/d/1.mov"]))
+        XCTAssertNil(LastCopyWarning(copies: copies, collectedPaths: ["/a", "/b", "/c"]))
+        XCTAssertNotNil(LastCopyWarning(copies: copies, collectedPaths: ["/a", "/b", "/c", "/d"]))
+        // The file at /d is another one now.
+        copies.add(scan("y", ["/d/1.mov", "/e/1.mov"]))
+        XCTAssertEqual(LastCopyWarning(copies: copies, collectedPaths: ["/a", "/b", "/c"])?.files.map(\.id), ["/a/1.mov"])
+    }
+
+    func testFindsMissingAndChangedCopies() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("GoCleanCopies-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let files = try ["same", "missing", "resized", "touched"].map { name in
+            let url = folder.appendingPathComponent(name)
+            try Data("abcd".utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            return DuplicateFileEntry(url: url, size: 4, modificationDate: date, creationDate: nil)
+        }
+        var copies = KnownCopies()
+        copies.add([DuplicateGroup(sha256: "x", fileSize: 4, files: files)])
+        XCTAssertEqual(copies.missingOrChanged(), [])
+        try FileManager.default.removeItem(at: files[1].url)
+        try Data("longer".utf8).write(to: files[2].url)
+        try FileManager.default.setAttributes([.modificationDate: date + 60], ofItemAtPath: files[3].url.path)
+        XCTAssertEqual(copies.missingOrChanged(), Set(files.dropFirst().map(\.id)))
     }
 
     func testWarnsWhenEveryCopyIsCollected() {
         let paths = ["/Users/me/Old/a.mov", "/Users/me/Movies/a.mov"]
-        XCTAssertEqual(warning([paths], collected: Set(paths))?.fileNames, ["a.mov"])
+        XCTAssertEqual(warning([paths], collected: Set(paths))?.files.map(\.fileName), ["a.mov"])
     }
 
     func testCountsCopiesInsideCollectedFolders() {
         let paths = ["/Users/me/Old/Project/a.mov", "/Users/me/Movies/a.mov"]
-        XCTAssertEqual(warning([paths], collected: ["/Users/me/Old", "/Users/me/Movies/a.mov"])?.fileNames, ["a.mov"])
-        XCTAssertEqual(warning([paths], collected: ["/Users/me/Old", "/Users/me/Movies"])?.fileNames, ["a.mov"])
+        XCTAssertEqual(warning([paths], collected: ["/Users/me/Old", "/Users/me/Movies/a.mov"])?.files.map(\.fileName), ["a.mov"])
+        XCTAssertEqual(warning([paths], collected: ["/Users/me/Old", "/Users/me/Movies"])?.files.map(\.fileName), ["a.mov"])
     }
 
     func testNoWarningWhileACopyIsLeft() {
@@ -34,7 +75,7 @@ final class LastCopyWarningTests: XCTestCase {
 
     func testNamesOnlyTheFilesThatWouldBeGone() {
         let gone = ["/a/one.mov", "/b/one.mov"], kept = ["/a/two.mov", "/c/two.mov"]
-        XCTAssertEqual(warning([gone, kept], collected: ["/a", "/b"])?.fileNames, ["one.mov"])
+        XCTAssertEqual(warning([gone, kept], collected: ["/a", "/b"])?.files.map(\.fileName), ["one.mov"])
     }
 
     func testTextNamesTheFilesAndSaysWhatCanBeUndone() throws {

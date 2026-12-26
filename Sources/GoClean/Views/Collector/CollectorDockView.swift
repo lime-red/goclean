@@ -7,6 +7,7 @@ public struct CollectorDockView: View {
     @Bindable public var viewModel: AppViewModel
     @State private var showPermanentEraseConfirm = false
     @State private var showLastCopyTrashConfirm = false
+    @State private var showLastCopyList = false
 
     private static let warningHeight: CGFloat = 50
     private static let spacing: CGFloat = 10
@@ -67,13 +68,35 @@ public struct CollectorDockView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
+            Button("Show All") { showLastCopyList = true }
+                .fixedSize()
+                .popover(isPresented: $showLastCopyList, arrowEdge: .top) { lastCopyList(warning) }
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 14)
         .frame(height: Self.warningHeight)
         .background(Color(red: 0.78, green: 0.12, blue: 0.18), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .help(warning.fileNames.prefix(40).joined(separator: "\n"))
-        .accessibilityElement(children: .combine)
+    }
+
+    private func lastCopyList(_ warning: LastCopyWarning) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(warning.files) { file in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(file.fileName)
+                            .font(.caption.weight(.semibold))
+                        Text(file.parentPath)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+        }
+        .foregroundStyle(.primary)
+        .frame(width: 440, height: min(320, 48 + CGFloat(warning.files.count) * 40))
     }
 
     private var dockBar: some View {

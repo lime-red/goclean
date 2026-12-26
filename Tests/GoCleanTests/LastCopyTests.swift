@@ -24,6 +24,7 @@ final class LastCopyTests: XCTestCase {
             let file = parent.appendingPathComponent("a.mov")
             try Data("same".utf8).write(to: file)
             let date = Date(timeIntervalSince1970: Double(index) * 1000)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
             return DuplicateFileEntry(url: file, size: 4, modificationDate: date, creationDate: date)
         }
         let viewModel = AppViewModel()
@@ -42,7 +43,7 @@ final class LastCopyTests: XCTestCase {
         viewModel.toggleStage(item: files[0].asCleanupItem())
         XCTAssertNil(viewModel.lastCopyWarning)
         viewModel.toggleStage(item: files[1].asCleanupItem())
-        XCTAssertEqual(viewModel.lastCopyWarning?.fileNames, ["a.mov"])
+        XCTAssertEqual(viewModel.lastCopyWarning?.files.map(\.fileName), ["a.mov"])
 
         await viewModel.executeCollector(mode: .permanentErase)
         for file in files { XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path)) }
@@ -73,5 +74,41 @@ final class LastCopyTests: XCTestCase {
         viewModel.smartStageDuplicates(strategy: .keepNewest)
         XCTAssertNil(viewModel.lastCopyWarning)
         XCTAssertEqual(viewModel.stagedItems.count, 1)
+    }
+
+    private func scan(_ viewModel: AppViewModel, _ name: String) async throws {
+        let target = folder.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        viewModel.scanDuplicates(root: target)
+        for _ in 0..<200 where viewModel.isScanningDuplicates { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertFalse(viewModel.isScanningDuplicates)
+    }
+
+    func testScanningAnotherFolderKeepsTheWarning() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        viewModel.stageItems(viewModel.duplicateGroups[0].files.map { $0.asCleanupItem() })
+        try await scan(viewModel, "Unrelated")
+        XCTAssertTrue(viewModel.duplicateGroups.isEmpty)
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+    }
+
+    func testACopyDeletedElsewhereDoesNotCountAfterAScan() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        let files = viewModel.duplicateGroups[0].files
+        viewModel.stageItems([files[0].asCleanupItem()])
+        XCTAssertNil(viewModel.lastCopyWarning)
+        try FileManager.default.removeItem(at: files[1].url)
+        try await scan(viewModel, "Unrelated")
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+    }
+
+    func testTheOnlyCopyLeftAfterACleanupStillWarns() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        let files = viewModel.duplicateGroups[0].files
+        viewModel.stageItems([files[0].asCleanupItem()])
+        await viewModel.executeCollector(mode: .permanentErase)
+        XCTAssertTrue(viewModel.duplicateGroups.isEmpty)
+        viewModel.stageItems([folderItem("Two")])
+        XCTAssertEqual(viewModel.lastCopyWarning?.files.map(\.id), [files[1].id])
     }
 }
