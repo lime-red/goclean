@@ -75,7 +75,7 @@ public struct CloudTally: Equatable, Sendable {
     public var downloadedFiles: Int = 0
     /// The full size of the cloud-only files, as stored online.
     public var cloudOnlyBytes: UInt64 = 0
-    /// Folders inside that the scan didn't walk into, whose contents are unknown.
+    /// Folders inside that the scan didn't walk into or couldn't read, whose contents are unknown.
     public var unscannedFolders: Int = 0
 
     public init(cloudOnlyFiles: Int = 0, downloadedFiles: Int = 0, cloudOnlyBytes: UInt64 = 0, unscannedFolders: Int = 0) {
@@ -114,6 +114,14 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     public let isCloudPlaceholder: Bool
     /// Set when this directory is a mount point the scan did not descend into.
     public let unscannedMount: MountKind?
+    /// True when the scan wasn't allowed to read this folder, so its contents and size are unknown.
+    public internal(set) var isUnreadable: Bool
+    /// Folders anywhere inside this one that the scan wasn't allowed to read, not counting itself.
+    /// Kept by `finalizeTree()` and the edits below.
+    public private(set) var unreadableFolderCount: Int
+    /// True in a running scan's live tree for a folder the scan hasn't opened yet, so it isn't known
+    /// whether it can be read. Stays true in the tree a stopped scan leaves behind.
+    public let isAwaitingScan: Bool
     public weak var parent: FileNode?
     public var children: [FileNode]
     /// Totals for the whole subtree of a directory, kept by `finalizeTree()` and the edits below.
@@ -133,6 +141,9 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         category: FileCategory? = nil,
         isCloudPlaceholder: Bool = false,
         unscannedMount: MountKind? = nil,
+        isUnreadable: Bool = false,
+        unreadableFolderCount: Int = 0,
+        isAwaitingScan: Bool = false,
         parent: FileNode? = nil,
         children: [FileNode] = [],
         rootBaseURL: URL? = nil
@@ -147,6 +158,9 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         self.category = category ?? FileCategory.classify(name: name, isDirectory: isDirectory, parentName: parent?.name)
         self.isCloudPlaceholder = isCloudPlaceholder
         self.unscannedMount = unscannedMount
+        self.isUnreadable = isUnreadable
+        self.unreadableFolderCount = unreadableFolderCount
+        self.isAwaitingScan = isAwaitingScan
         self.parent = parent
         self.children = children
         self.rootBaseURL = rootBaseURL
@@ -184,7 +198,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     /// Cloud-only and downloaded file counts for this node's whole subtree (or for this file).
     public var cloudTally: CloudTally {
         if isDirectory {
-            return unscannedMount != nil ? CloudTally(unscannedFolders: 1) : subtreeCloudTally
+            return hasKnownSize ? subtreeCloudTally : CloudTally(unscannedFolders: 1)
         }
         if isCloudPlaceholder {
             return CloudTally(cloudOnlyFiles: 1, cloudOnlyBytes: logicalSize)
@@ -198,6 +212,33 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         guard isDirectory else { return false }
         let tally = cloudTally
         return tally.cloudOnlyFiles > 0 && tally.downloadedFiles == 0 && tally.unscannedFolders == 0
+    }
+
+    /// False for a folder whose contents weren't scanned: a skipped mount point, or one the scan
+    /// wasn't allowed to read. Its `physicalSize` of 0 means "unknown", not "empty".
+    public var hasKnownSize: Bool {
+        unscannedMount == nil && !isUnreadable
+    }
+
+    /// Whether this item may be staged for deletion. Never when its contents are unknown.
+    public var canBeStaged: Bool { hasKnownSize && !isAwaitingScan }
+
+    /// The ones of `paths` that this tree shows as folders the scan couldn't read.
+    public func unreadablePaths(among paths: [String]) -> [String] {
+        paths.filter { descendant(atPath: $0)?.isUnreadable == true }
+    }
+
+    /// How many unreadable folders this node adds to its parent's `unreadableFolderCount`.
+    private var unreadableContribution: Int {
+        isUnreadable ? 1 : unreadableFolderCount
+    }
+
+    /// The order of a folder's children: largest first, then by name, with folders the scan
+    /// couldn't read after everything else, because their size is unknown rather than 0.
+    static func listOrder(_ lhs: FileNode, _ rhs: FileNode) -> Bool {
+        if lhs.isUnreadable != rhs.isUnreadable { return rhs.isUnreadable }
+        if lhs.physicalSize != rhs.physicalSize { return lhs.physicalSize > rhs.physicalSize }
+        return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
     }
 
     /// Ancestor chain from root down to `self` (inclusive) for breadcrumb navigation.
@@ -229,6 +270,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         var totalLog: UInt64 = 0
         var totalFiles = 0
         var tally = CloudTally()
+        var unreadable = 0
         for child in children {
             if child.isDirectory {
                 child.finalizeTree()
@@ -237,14 +279,11 @@ public final class FileNode: Identifiable, @unchecked Sendable {
             totalLog &+= child.logicalSize
             totalFiles += child.isDirectory ? child.fileCount : 1
             tally.add(child.cloudTally)
+            unreadable += child.unreadableContribution
         }
         self.subtreeCloudTally = tally
-        children.sort { lhs, rhs in
-            if lhs.physicalSize != rhs.physicalSize {
-                return lhs.physicalSize > rhs.physicalSize
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        self.unreadableFolderCount = unreadable
+        children.sort(by: Self.listOrder)
         self.physicalSize = totalPhys
         self.logicalSize = totalLog
         self.fileCount = totalFiles
@@ -263,7 +302,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
             let deltaPhys = removed.physicalSize
             let deltaLog = removed.logicalSize
             let deltaFiles = removed.isDirectory ? removed.fileCount : 1
-            propagateSubtraction(physical: deltaPhys, logical: deltaLog, files: deltaFiles, tally: removed.cloudTally)
+            propagateSubtraction(physical: deltaPhys, logical: deltaLog, files: deltaFiles, tally: removed.cloudTally, unreadable: removed.unreadableContribution)
             return true
         }
         for child in children where child.isDirectory {
@@ -277,14 +316,15 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         return false
     }
 
-    private func propagateSubtraction(physical: UInt64, logical: UInt64, files: Int, tally: CloudTally) {
+    private func propagateSubtraction(physical: UInt64, logical: UInt64, files: Int, tally: CloudTally, unreadable: Int) {
         var cursor: FileNode? = self
         while let node = cursor {
             node.subtreeCloudTally.subtract(tally)
+            node.unreadableFolderCount = max(0, node.unreadableFolderCount - unreadable)
             node.physicalSize = node.physicalSize > physical ? node.physicalSize - physical : 0
             node.logicalSize = node.logicalSize > logical ? node.logicalSize - logical : 0
             node.fileCount = max(0, node.fileCount - files)
-            node.children.sort { $0.physicalSize > $1.physicalSize }
+            node.children.sort(by: Self.listOrder)
             cursor = node.parent
         }
     }
@@ -300,19 +340,16 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         let newFiles = new.isDirectory ? new.fileCount : 1
         let oldTally = old.cloudTally
         let newTally = new.cloudTally
+        let unreadableChange = new.unreadableContribution - old.unreadableContribution
         var cursor: FileNode? = self
         while let node = cursor {
             node.subtreeCloudTally.subtract(oldTally)
             node.subtreeCloudTally.add(newTally)
+            node.unreadableFolderCount = max(0, node.unreadableFolderCount + unreadableChange)
             node.physicalSize = node.physicalSize &- old.physicalSize &+ new.physicalSize
             node.logicalSize = node.logicalSize &- old.logicalSize &+ new.logicalSize
             node.fileCount = max(0, node.fileCount - oldFiles + newFiles)
-            node.children.sort { lhs, rhs in
-                if lhs.physicalSize != rhs.physicalSize {
-                    return lhs.physicalSize > rhs.physicalSize
-                }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            }
+            node.children.sort(by: Self.listOrder)
             cursor = node.parent
         }
         return true

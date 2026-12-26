@@ -163,6 +163,9 @@ private struct LocationRow: View {
                         ProgressView().controlSize(.mini)
                         Text("Scanning…")
                     }
+                } else if node?.isUnreadable == true {
+                    Label("No access", systemImage: "lock.fill")
+                        .help("GoClean isn't allowed to read this folder, so its size is unknown and isn't counted.")
                 } else if let node, isScanned {
                     Text(ByteFormatting.string(from: node.physicalSize))
                         .font(.caption.weight(.semibold).monospacedDigit())

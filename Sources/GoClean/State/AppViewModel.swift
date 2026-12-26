@@ -305,6 +305,7 @@ public final class AppViewModel {
                         // the live root while scanning (zooming in is disabled until the scan finishes).
                         self.rootNode = node
                         self.currentZoomNode = node
+                        self.unstageUnreadable(in: node)
                     }
                     if progress.isComplete {
                         self.isScanningDisk = false
@@ -461,6 +462,7 @@ public final class AppViewModel {
                 self.skippedMounts.removeAll { $0.path == target.path || $0.path.hasPrefix(target.path + "/") }
                 self.skippedMounts.append(contentsOf: finished.skippedMounts)
                 self.treeRevision += 1
+                self.unstageUnreadable(in: scanned)
                 if opensResult {
                     // Opening the scanned folder is a step forward: Back returns to where it was clicked.
                     self.navigate(to: scanned)
@@ -747,6 +749,14 @@ public final class AppViewModel {
             alertMessage = "\(node.name) is a mount point that wasn't scanned, so it can't be staged. Scan it on its own first."
             return
         }
+        guard !node.isAwaitingScan else {
+            alertMessage = "The scan hasn't opened \(node.name) yet, so it can't be staged. Let the scan finish, or scan the folder on its own."
+            return
+        }
+        guard node.canBeStaged else {
+            alertMessage = "GoClean isn't allowed to read \(node.name), so it can't tell what is inside or how big it is, and it can't be staged."
+            return
+        }
         let classifier = FileSafetyClassifier()
         let evaluated = classifier.classify(
             url: node.url,
@@ -788,6 +798,18 @@ public final class AppViewModel {
         if let firstBlock = blockedReasons.first {
             alertMessage = "Protected path skipped: \(firstBlock)"
         }
+    }
+
+    /// Takes folders out of the Collector that a scan has now found it can't read: what they hold
+    /// is no longer known, so they can't stay queued for deletion.
+    private func unstageUnreadable(in tree: FileNode) {
+        guard !stagedItems.isEmpty else { return }
+        let paths = tree.unreadablePaths(among: stagedItems.map(\.id))
+        guard let first = paths.first else { return }
+        paths.forEach(unstage(id:))
+        let name = (first as NSString).lastPathComponent
+        let what = paths.count == 1 ? "\(name) was" : "\(name) and \(paths.count - 1) more were"
+        alertMessage = "\(what) taken out of the Collector: GoClean is no longer allowed to read what is inside."
     }
 
     public func unstage(id: String) {

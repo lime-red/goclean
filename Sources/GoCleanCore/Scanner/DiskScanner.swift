@@ -49,6 +49,7 @@ public struct ScanProgress: Sendable {
 /// - Avoids macOS APFS firmlink double-counting (`/System/Volumes`, `/Volumes`, `/dev`, `/net`).
 /// - Stays on the scanned filesystem by default: network, FUSE and other-volume mount points
 ///   become unscanned placeholders unless `ScanOptions` allows crossing into them.
+/// - Marks folders it isn't allowed to read (`FileNode.isUnreadable`) instead of calling them empty.
 public final class ConcurrentScanEngine: Sendable {
     /// Darwin `SF_DATALESS` flag (`0x40000000`) indicating a cloud placeholder with no local blocks.
     private static let sfDatalessFlag: UInt32 = 0x4000_0000
@@ -247,12 +248,14 @@ public final class ConcurrentScanEngine: Sendable {
                 )
 
                 // Read immediate top-level entries to fan out across worker tasks
-                guard let topEntries = Self.readDirectoryEntries(
+                let rootRead = Self.readDirectoryEntries(
                     atPath: standardized.path,
                     device: rootDevice,
                     isSystemRoot: isSystemRoot,
                     boundary: boundary
-                ) else {
+                )
+                rootNode.isUnreadable = rootRead.accessDenied
+                guard let topEntries = rootRead.entries else {
                     continuation.yield(ScanProgress(
                         scannedFiles: 0,
                         scannedDirectories: 1,
@@ -350,6 +353,10 @@ public final class ConcurrentScanEngine: Sendable {
                             physicalSize: snap.bytes,
                             logicalSize: snap.bytes,
                             fileCount: snap.files,
+                            isUnreadable: rootNode.isUnreadable,
+                            unreadableFolderCount: topLevel.reduce(0) {
+                                $0 + ($1.isUnreadable ? 1 : $1.unreadableInside)
+                            },
                             rootBaseURL: standardized
                         )
                         liveRoot.children = directChildNodes
@@ -366,10 +373,13 @@ public final class ConcurrentScanEngine: Sendable {
                                     category: child.category,
                                     isCloudPlaceholder: child.isCloudPlaceholder,
                                     unscannedMount: child.unscannedMount,
+                                    isUnreadable: totals?.isUnreadable ?? false,
+                                    unreadableFolderCount: totals?.unreadableInside ?? 0,
+                                    isAwaitingScan: totals.map { !$0.hasBeenOpened } ?? false,
                                     parent: liveRoot
                                 )
                             }
-                            .sorted { $0.physicalSize > $1.physicalSize }
+                            .sorted(by: FileNode.listOrder)
 
                         continuation.yield(ScanProgress(
                             scannedFiles: snap.files,
@@ -468,6 +478,8 @@ public final class ConcurrentScanEngine: Sendable {
 
     private enum EntryInspection {
         case ignore
+        /// The entry's own details couldn't be read for lack of permission.
+        case accessDenied
         case unscannedMount(SkippedMount, stat: stat?)
         case directory(stat, crossing: Crossing?)
         case regularFile(stat)
@@ -513,6 +525,12 @@ public final class ConcurrentScanEngine: Sendable {
             var files = 0
             /// Directories of this folder queued or being read; zero means the folder is done.
             var pendingDirectories = 1
+            /// The scan has got to the folder itself, whether or not it could be read.
+            var hasBeenOpened = false
+            /// The folder itself couldn't be read.
+            var isUnreadable = false
+            /// Folders inside it that couldn't be read.
+            var unreadableInside = 0
         }
 
         private let topLevelLock = OSAllocatedUnfairLock(initialState: [TopLevelTotals]())
@@ -521,13 +539,32 @@ public final class ConcurrentScanEngine: Sendable {
             topLevelLock.withLock { $0 = ids.map { TopLevelTotals(id: $0) } }
         }
 
+        /// Records a directory the scan wasn't allowed to read, for the live map.
+        func recordUnreadable(topLevelIndex: Int, node: FileNode) {
+            topLevelLock.withLock { totals in
+                if totals[topLevelIndex].id == node.id {
+                    totals[topLevelIndex].isUnreadable = true
+                } else {
+                    totals[topLevelIndex].unreadableInside += 1
+                }
+            }
+        }
+
         /// Records one directory read: its direct file sizes, and the subfolders it queued.
         func finishDirectory(topLevelIndex: Int, bytes: UInt64, files: Int, newSubdirectories: Int) {
             topLevelLock.withLock { totals in
                 totals[topLevelIndex].bytes &+= bytes
                 totals[topLevelIndex].files += files
                 totals[topLevelIndex].pendingDirectories += newSubdirectories - 1
+                // The folder itself is always the first of its directories to be read.
+                totals[topLevelIndex].hasBeenOpened = true
             }
+        }
+
+        /// Records a directory taken off the queue without being read. A top-level folder skipped
+        /// like this keeps counting as not opened, so it can't be staged.
+        func skipDirectory(topLevelIndex: Int) {
+            topLevelLock.withLock { $0[topLevelIndex].pendingDirectories -= 1 }
         }
 
         func topLevelTotals() -> [TopLevelTotals] {
@@ -586,7 +623,9 @@ public final class ConcurrentScanEngine: Sendable {
         }
 
         var st = stat()
-        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return .ignore }
+        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return isAccessDenied(errno) ? .accessDenied : .ignore
+        }
         switch st.st_mode & S_IFMT {
         case S_IFDIR:
             let decision = boundary.decisionAfterStat(
@@ -649,17 +688,25 @@ public final class ConcurrentScanEngine: Sendable {
         }
     }
 
+    /// Whether a failed call was refused for lack of permission, rather than the item having gone.
+    private static func isAccessDenied(_ code: Int32) -> Bool {
+        code == EACCES || code == EPERM
+    }
+
+    /// The entries of a scan's root folder, or nil if it couldn't be opened. `accessDenied` is set
+    /// when that, or every entry in it, was refused for lack of permission.
     private static func readDirectoryEntries(
         atPath path: String,
         device: dev_t,
         isSystemRoot: Bool,
         boundary: MountBoundary
-    ) -> [DirectoryEntry]? {
-        guard let dir = opendir(path) else { return nil }
+    ) -> (entries: [DirectoryEntry]?, accessDenied: Bool) {
+        guard let dir = opendir(path) else { return (nil, isAccessDenied(errno)) }
         defer { closedir(dir) }
         let fd = dirfd(dir)
 
         var entries: [DirectoryEntry] = []
+        var deniedEntries = false
         while let entryPtr = readdir(dir) {
             let name = entryName(entryPtr)
             if name == "." || name == ".." { continue }
@@ -675,6 +722,8 @@ public final class ConcurrentScanEngine: Sendable {
             ) {
             case .ignore:
                 continue
+            case .accessDenied:
+                deniedEntries = true
             case let .unscannedMount(mount, st):
                 entries.append(DirectoryEntry(
                     name: name, fullPath: fullPath, stat: st ?? stat(),
@@ -695,7 +744,7 @@ public final class ConcurrentScanEngine: Sendable {
                 ))
             }
         }
-        return entries
+        return (entries, deniedEntries && entries.isEmpty)
     }
 
     /// One scan worker: takes directories off the shared queue until the walk is finished or cancelled.
@@ -713,12 +762,16 @@ public final class ConcurrentScanEngine: Sendable {
         while let item = queue.pop() {
             // A location switched off mid-scan isn't read any further; the scan drops it at the end.
             if let location = item.location, !boundary.crosses(into: location.kind, path: location.path) {
-                state.finishDirectory(topLevelIndex: item.topLevelIndex, bytes: 0, files: 0, newSubdirectories: 0)
+                state.skipDirectory(topLevelIndex: item.topLevelIndex)
                 queue.finishedOne()
                 continue
             }
             let result = readDirectory(item, isSystemRoot: isSystemRoot, boundary: boundary, state: state)
             item.node.children = result.children
+            if result.accessDenied {
+                item.node.isUnreadable = true
+                state.recordUnreadable(topLevelIndex: item.topLevelIndex, node: item.node)
+            }
             // Queue the subfolders before marking this one finished, so the queue never looks empty
             // while work remains.
             queue.push(result.subdirectories)
@@ -752,6 +805,8 @@ public final class ConcurrentScanEngine: Sendable {
         var subdirectories: [DirectoryWorkQueue.Item] = []
         var bytes: UInt64 = 0
         var files = 0
+        /// The directory, or every entry in it, was refused for lack of permission.
+        var accessDenied = false
     }
 
     /// Reads one directory: child nodes for its files, folders and unscanned mounts, plus work items
@@ -763,10 +818,14 @@ public final class ConcurrentScanEngine: Sendable {
         state: ScanSharedState
     ) -> DirectoryReadResult {
         var result = DirectoryReadResult()
-        guard let dir = opendir(item.path) else { return result }
+        guard let dir = opendir(item.path) else {
+            result.accessDenied = isAccessDenied(errno)
+            return result
+        }
         defer { closedir(dir) }
         let fd = dirfd(dir)
 
+        var deniedEntries = false
         while let entryPtr = readdir(dir) {
             let name = entryName(entryPtr)
             if name == "." || name == ".." { continue }
@@ -782,6 +841,10 @@ public final class ConcurrentScanEngine: Sendable {
             ) {
             case .ignore:
                 continue
+
+            case .accessDenied:
+                // A folder that can be listed but not entered refuses every entry's details.
+                deniedEntries = true
 
             case let .unscannedMount(mount, st):
                 let modDate = st.map { Date(timeIntervalSince1970: TimeInterval($0.st_mtimespec.tv_sec)) }
@@ -841,6 +904,7 @@ public final class ConcurrentScanEngine: Sendable {
                 result.files += 1
             }
         }
+        result.accessDenied = deniedEntries && result.children.isEmpty
         return result
     }
 }
