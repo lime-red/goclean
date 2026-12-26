@@ -105,12 +105,24 @@ public struct CleanupItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// How sure the orphan search is that nothing installed owns some leftover data.
+public enum OrphanStatus: String, CaseIterable, Sendable, Hashable {
+    /// It is named with a clear bundle ID, and nothing installed matches it.
+    case likelyOrphaned = "Likely orphaned"
+    /// Nothing installed matches its name, but the name doesn't say what made it.
+    case unknown = "Unknown"
+
+    public var confidence: ConfidenceLevel {
+        self == .likelyOrphaned ? .medium : .review
+    }
+}
+
 /// Grouped orphaned app leftovers belonging to one inferred deleted application.
 public struct OrphanAppGroup: Identifiable, Hashable, Sendable {
     public let id: String
     public let appName: String
     public let bundleHint: String?
-    public let confidence: ConfidenceLevel
+    public let status: OrphanStatus
     public let rationale: String
     public let items: [CleanupItem]
 
@@ -118,18 +130,36 @@ public struct OrphanAppGroup: Identifiable, Hashable, Sendable {
         items.reduce(0) { $0 &+ $1.size }
     }
 
+    /// When anything in the group last changed.
+    public var lastChanged: Date? {
+        items.compactMap(\.lastModified).max()
+    }
+
+    /// What a button that takes several items at once may stage: nothing from an Unknown group,
+    /// whose items have to be picked one by one.
+    public var bulkSelectableItems: [CleanupItem] {
+        status == .likelyOrphaned ? items : []
+    }
+
+    /// Leaves out of `items` what the orphan search called Unknown. Other lists can hold the same
+    /// folder, such as one in `~/Library/Caches`, and mustn't take it in bulk either.
+    public static func excludingUnknown(_ items: [CleanupItem], in groups: [OrphanAppGroup]) -> [CleanupItem] {
+        let unknown = Set(groups.lazy.filter { $0.status == .unknown }.flatMap(\.items).map(\.id))
+        return items.filter { !unknown.contains($0.id) }
+    }
+
     public init(
         id: String,
         appName: String,
         bundleHint: String?,
-        confidence: ConfidenceLevel,
+        status: OrphanStatus,
         rationale: String,
         items: [CleanupItem]
     ) {
         self.id = id
         self.appName = appName
         self.bundleHint = bundleHint
-        self.confidence = confidence
+        self.status = status
         self.rationale = rationale
         self.items = items.sorted { $0.size > $1.size }
     }

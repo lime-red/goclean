@@ -1,18 +1,15 @@
 import Foundation
 
 /// Detects orphaned application leftovers in `~/Library` whose owning macOS app is no longer installed.
+///
+/// The aim is few wrong answers: a leftover that goes unlisted is harmless, live data that is
+/// called orphaned isn't. Anything `InstalledSoftwareIndex` ties to installed software is left out,
+/// as is anything of Apple's.
 public struct OrphanAppAnalyzer: Sendable {
-    public struct InstalledAppSignature: Sendable {
-        public let bundleID: String?
-        public let normalizedTokens: Set<String>
-        public let appGroups: Set<String>
-    }
-
     private let homeDirectory: URL
-    private let applicationDirectories: [URL]
-    private let includeCLIToolNames: Bool
+    private let sources: InstalledSoftwareIndex.Sources
 
-    /// Critical Apple / macOS / standard runtime identifiers that must never be flagged as orphaned.
+    /// Names of macOS data and of common runtimes and tools that must never be flagged as orphaned.
     private static let protectedIdentifiers: Set<String> = [
         "apple", "com.apple", "clouddocs", "mobilesync", "addressbook", "callhistorydb",
         "callhistorytransactions", "knowledge", "crashreporter", "icdd", "syncservices",
@@ -35,49 +32,38 @@ public struct OrphanAppAnalyzer: Sendable {
         "animoji", "avfoundation", "bird", "caches", "cloudkit", "com.goclean.app", "goclean"
     ]
 
+    /// - Parameter sources: where to look for installed software; this Mac's own places by default.
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        applicationDirectories: [URL]? = nil,
-        includeCLIToolNames: Bool = true
+        sources: InstalledSoftwareIndex.Sources? = nil
     ) {
-        self.homeDirectory = homeDirectory.standardizedFileURL
-        self.applicationDirectories = applicationDirectories ?? [
-            URL(fileURLWithPath: "/Applications"),
-            homeDirectory.appendingPathComponent("Applications"),
-            URL(fileURLWithPath: "/System/Applications"),
-            URL(fileURLWithPath: "/System/Applications/Utilities")
-        ]
-        self.includeCLIToolNames = includeCLIToolNames
+        let home = homeDirectory.standardizedFileURL
+        self.homeDirectory = home
+        self.sources = sources ?? .live(home: home)
     }
+
+    private static let scanLocations: [(subdir: String, label: String, isPlistOnly: Bool)] = [
+        ("Application Support", "Application Support", false),
+        ("Caches", "App Cache", false),
+        ("Containers", "Sandbox Container", false),
+        ("Saved Application State", "Saved State", false),
+        ("HTTPStorages", "HTTP Storage", false),
+        ("WebKit", "WebKit Data", false),
+        ("Logs", "App Logs", false),
+        ("Preferences", "Preferences", true),
+        ("LaunchAgents", "Launch Agent", true)
+    ]
 
     public func analyze() async -> [OrphanAppGroup] {
         await Task.detached(priority: .userInitiated) {
-            let installedIndex = Self.buildInstalledIndex(
-                appDirectories: applicationDirectories,
-                includeCLITools: includeCLIToolNames
-            )
+            let index = InstalledSoftwareIndex(sources: sources)
             let libraryURL = homeDirectory.appendingPathComponent("Library")
-            let fm = FileManager.default
+            var groups: [String: (match: Candidate, items: [CleanupItem])] = [:]
 
-            let scanLocations: [(subdir: String, label: String, isPlistOnly: Bool)] = [
-                ("Application Support", "Application Support", false),
-                ("Caches", "App Cache", false),
-                ("Containers", "Sandbox Container", false),
-                ("Saved Application State", "Saved State", false),
-                ("HTTPStorages", "HTTP Storage", false),
-                ("WebKit", "WebKit Data", false),
-                ("Logs", "App Logs", false),
-                ("Preferences", "Preferences", true),
-                ("LaunchAgents", "Launch Agent", true)
-            ]
-
-            var groupedItems: [String: (name: String, bundleHint: String?, confidence: ConfidenceLevel, rationale: String, items: [CleanupItem])] = [:]
-
-            for loc in scanLocations {
+            for loc in Self.scanLocations {
                 if Task.isCancelled { break }
-                let folderURL = libraryURL.appendingPathComponent(loc.subdir)
-                guard let entries = try? fm.contentsOfDirectory(
-                    at: folderURL,
+                guard let entries = try? FileManager.default.contentsOfDirectory(
+                    at: libraryURL.appendingPathComponent(loc.subdir),
                     includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
                     options: [.skipsHiddenFiles]
                 ) else {
@@ -86,65 +72,44 @@ public struct OrphanAppAnalyzer: Sendable {
 
                 for entryURL in entries {
                     let rawName = entryURL.lastPathComponent
-                    if loc.isPlistOnly && !rawName.hasSuffix(".plist") {
-                        continue
-                    }
-
-                    guard let candidate = Self.evaluateCandidate(
-                        name: rawName,
-                        locationLabel: loc.label,
-                        installedIndex: installedIndex
-                    ) else {
-                        continue
-                    }
+                    if loc.isPlistOnly && !rawName.hasSuffix(".plist") { continue }
+                    guard let name = Self.ownerName(of: entryURL),
+                          let candidate = Self.evaluateCandidate(name: name, index: index) else { continue }
 
                     let sizeInfo = ConcurrentScanEngine.calculatePhysicalSize(at: entryURL)
                     // Skip tiny/empty 0-byte placeholders unless it's a plist/LaunchAgent
-                    if sizeInfo.physical == 0 && sizeInfo.logical < 1024 {
-                        continue
-                    }
-
-                    let effectiveSize = max(sizeInfo.physical, sizeInfo.logical)
-                    let isDir = (try? entryURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if sizeInfo.physical == 0 && sizeInfo.logical < 1024 { continue }
 
                     let item = CleanupItem(
                         url: entryURL,
                         displayName: rawName,
                         subtitle: "~/Library/\(loc.subdir)",
-                        size: effectiveSize,
+                        size: max(sizeInfo.physical, sizeInfo.logical),
                         bucket: .orphanedAppData,
-                        confidence: candidate.confidence,
-                        rationale: candidate.rationale,
+                        confidence: candidate.status.confidence,
+                        rationale: candidate.reason,
                         lastModified: sizeInfo.latestModDate,
                         tag: loc.label,
-                        isDirectory: isDir
+                        isDirectory: (try? entryURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                     )
-
-                    if var existing = groupedItems[candidate.groupKey] {
-                        existing.items.append(item)
-                        if candidate.confidence > existing.confidence {
-                            existing.confidence = candidate.confidence
-                        }
-                        groupedItems[candidate.groupKey] = existing
-                    } else {
-                        groupedItems[candidate.groupKey] = (
-                            name: candidate.displayName,
-                            bundleHint: candidate.bundleHint,
-                            confidence: candidate.confidence,
-                            rationale: candidate.rationale,
-                            items: [item]
-                        )
-                    }
+                    groups[candidate.groupKey, default: (candidate, [])].items.append(item)
                 }
             }
 
-            return groupedItems.map { key, value in
+            // The data of an orphan's helpers (com.vendor.app.ShipIt) goes with the orphan itself.
+            for key in groups.keys.sorted(by: { $0.count > $1.count }) {
+                guard let parent = Self.appID(ofHelper: key), groups[parent] != nil,
+                      let helper = groups.removeValue(forKey: key) else { continue }
+                groups[parent]?.items += helper.items
+            }
+
+            return groups.map { key, value in
                 OrphanAppGroup(
                     id: key,
-                    appName: value.name,
-                    bundleHint: value.bundleHint,
-                    confidence: value.confidence,
-                    rationale: value.rationale,
+                    appName: value.match.displayName,
+                    bundleHint: value.match.bundleID,
+                    status: value.match.status,
+                    rationale: value.match.reason,
                     items: value.items
                 )
             }
@@ -153,213 +118,113 @@ public struct OrphanAppAnalyzer: Sendable {
         }.value
     }
 
-    // MARK: - Indexing & Matching
+    // MARK: - Matching
 
-    private struct InstalledIndex {
-        var bundleIDs: Set<String> = []
-        var appTokens: Set<String> = []
-        var vendorTokens: Set<String> = []
-    }
-
-    private struct CandidateMatch {
+    private struct Candidate {
         let groupKey: String
         let displayName: String
-        let bundleHint: String?
-        let confidence: ConfidenceLevel
-        let rationale: String
+        let bundleID: String?
+        let status: OrphanStatus
+        let reason: String
     }
 
-    private static func buildInstalledIndex(appDirectories: [URL], includeCLITools: Bool) -> InstalledIndex {
-        var index = InstalledIndex()
-        let fm = FileManager.default
-
-        for dir in appDirectories {
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for item in items {
-                if item.pathExtension.lowercased() == "app" {
-                    indexAppBundle(at: item, into: &index)
-                } else {
-                    // Check one level deeper (e.g. /Applications/Utilities/Foo.app or /Applications/Setapp/Bar.app)
-                    var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
-                        if let nested = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                            for sub in nested where sub.pathExtension.lowercased() == "app" {
-                                indexAppBundle(at: sub, into: &index)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if includeCLITools {
-            let cliDirs = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin"]
-            for path in cliDirs {
-                if let entries = try? fm.contentsOfDirectory(atPath: path) {
-                    for entry in entries {
-                        let token = normalizeToken(entry)
-                        if token.count >= 3 {
-                            index.appTokens.insert(token)
-                        }
-                    }
-                }
-            }
-        }
-
-        return index
-    }
-
-    private static func indexAppBundle(at appURL: URL, into index: inout InstalledIndex) {
-        let baseName = appURL.deletingPathExtension().lastPathComponent
-        insertTokenVariants(baseName, into: &index.appTokens)
-
-        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        guard let dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else { return }
-
-        if let bundleID = dict["CFBundleIdentifier"] as? String {
-            let lowerID = bundleID.lowercased()
-            index.bundleIDs.insert(lowerID)
-            let parts = lowerID.split(separator: ".").map(String.init)
-            if parts.count >= 2 {
-                // Record vendor + product tokens
-                let vendor = normalizeToken(parts[1])
-                if vendor.count >= 3 {
-                    index.vendorTokens.insert(vendor)
-                }
-                if let last = parts.last {
-                    insertTokenVariants(last, into: &index.appTokens)
-                }
-                if parts.count >= 3 {
-                    insertTokenVariants(parts.dropFirst(2).joined(separator: ""), into: &index.appTokens)
-                }
-            }
-        }
-        if let name = dict["CFBundleName"] as? String {
-            insertTokenVariants(name, into: &index.appTokens)
-        }
-        if let displayName = dict["CFBundleDisplayName"] as? String {
-            insertTokenVariants(displayName, into: &index.appTokens)
-        }
-        if let exec = dict["CFBundleExecutable"] as? String {
-            insertTokenVariants(exec, into: &index.appTokens)
-        }
-    }
-
-    private static func insertTokenVariants(_ raw: String, into set: inout Set<String>) {
-        let norm = normalizeToken(raw)
-        if norm.count >= 2 {
-            set.insert(norm)
-        }
-        for part in raw.components(separatedBy: CharacterSet.alphanumerics.inverted) where part.count >= 3 {
-            set.insert(part.lowercased())
-        }
-    }
-
-    private static func normalizeToken(_ string: String) -> String {
-        string.lowercased().filter { $0.isLetter || $0.isNumber }
-    }
-
-    private static func evaluateCandidate(
-        name: String,
-        locationLabel: String,
-        installedIndex: InstalledIndex
-    ) -> CandidateMatch? {
-        // Strip known suffixes like .plist, .savedState, .LSSharedFileList.plist
-        var cleaned = name
-        for suffix in [".savedState", ".plist", ".LSSharedFileList.plist", ".binarycookies"] {
-            if cleaned.lowercased().hasSuffix(suffix.lowercased()) {
-                cleaned = String(cleaned.dropLast(suffix.count))
-            }
-        }
-
-        let lower = cleaned.lowercased()
-        let norm = normalizeToken(cleaned)
-
-        // Never flag Apple or protected system entries
-        if lower.hasPrefix("com.apple.") || lower.hasPrefix("group.com.apple.") || lower.hasPrefix("apple.") {
-            return nil
-        }
-        if protectedIdentifiers.contains(lower) || protectedIdentifiers.contains(norm) {
-            return nil
-        }
-        if lower.hasPrefix("org.macos") || lower.hasPrefix("system.") || lower.hasPrefix("com.openssh") {
-            return nil
-        }
-
-        // Check if this matches any installed bundle ID directly or as prefix/helper
-        if installedIndex.bundleIDs.contains(lower) {
-            return nil
-        }
-        for installedID in installedIndex.bundleIDs {
-            if lower.hasPrefix(installedID + ".") || installedID.hasPrefix(lower + ".") {
-                return nil
-            }
-        }
-
-        let looksLikeBundleID = lower.contains(".") && (
-            lower.hasPrefix("com.") || lower.hasPrefix("org.") ||
-            lower.hasPrefix("net.") || lower.hasPrefix("io.") ||
-            lower.hasPrefix("app.") || lower.hasPrefix("dev.") ||
-            lower.hasPrefix("co.") || lower.hasPrefix("me.") ||
-            lower.hasPrefix("ch.") || lower.hasPrefix("de.") ||
-            lower.hasPrefix("uk.") || lower.hasPrefix("jp.")
+    /// The name to look up for an entry. macOS names the containers of iPhone and iPad apps with a
+    /// UUID and keeps the bundle ID in a file inside; without that there's nothing to go on, so nil.
+    private static func ownerName(of entry: URL) -> String? {
+        let name = entry.lastPathComponent
+        guard UUID(uuidString: name) != nil else { return name }
+        let metadata = NSDictionary(
+            contentsOf: entry.appendingPathComponent(".com.apple.containermanagerd.metadata.plist")
         )
+        return metadata?["MCMMetadataIdentifier"] as? String
+    }
 
-        if looksLikeBundleID {
-            let parts = lower.split(separator: ".").map(String.init)
-            let meaningfulParts = parts.dropFirst() // drop TLD (com/org/io)
-            for part in meaningfulParts {
-                let pNorm = normalizeToken(part)
-                if protectedIdentifiers.contains(pNorm) {
-                    return nil
-                }
-                if pNorm.count >= 4 && installedIndex.appTokens.contains(pNorm) {
-                    return nil
-                }
+    /// `com.vendor.app` for `com.vendor.app.ShipIt`, or nil for an ID that isn't clearly a helper's.
+    /// Any other longer ID may be another app: `io.github.bob.editor` isn't a part of `io.github.bob`.
+    private static func appID(ofHelper id: String) -> String? {
+        for suffix in [".shipit", ".helper", ".launcher", ".updater", ".loginitem"] where id.hasSuffix(suffix) {
+            return String(id.dropLast(suffix.count))
+        }
+        return nil
+    }
+
+    private static let fileSuffixes = [".savedstate", ".plist", ".lssharedfilelist", ".binarycookies", ".log"]
+
+    /// Makers of code that many apps carry inside them (image caches, crash reporters, analytics).
+    /// It names its folders after itself, so nothing tells which app one belongs to.
+    private static let sharedLibraryVendors: Set<String> = [
+        "com.alamofire", "com.amplitude", "com.bugsnag", "com.crashlytics", "com.datadoghq", "com.firebase",
+        "com.hackemist", "com.launchdarkly", "com.mixpanel", "com.onevcat", "com.plausiblelabs", "com.posthog",
+        "com.revenuecat", "com.segment", "io.sentry", "org.sparkle-project"
+    ]
+
+    /// Nil when the entry is Apple's, or belongs to something installed.
+    private static func evaluateCandidate(name: String, index: InstalledSoftwareIndex) -> Candidate? {
+        var cleaned = name
+        while let suffix = fileSuffixes.first(where: { cleaned.lowercased().hasSuffix($0) }) {
+            // An app's own ID can end like this too.
+            if index.isInUse(bundleID: cleaned) { return nil }
+            cleaned = String(cleaned.dropLast(suffix.count))
+        }
+        let lower = cleaned.lowercased()
+        let norm = InstalledSoftwareIndex.normalized(cleaned)
+        guard !norm.isEmpty, !index.isApples(name: cleaned) else { return nil }
+        if lower.hasPrefix("org.macos") || lower.hasPrefix("system.") || lower.hasPrefix("com.openssh") { return nil }
+        if protectedIdentifiers.contains(norm) { return nil }
+        let parts = cleaned.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        if parts.contains(where: { $0.count >= 3 && protectedIdentifiers.contains($0.lowercased()) }) { return nil }
+
+        if index.isInUse(bundleID: cleaned) { return nil }
+
+        let (bundleID, _) = InstalledSoftwareIndex.strippingContainerPrefixes(cleaned)
+        if isClearBundleID(bundleID) {
+            let components = bundleID.split(separator: ".").map(String.init)
+            let vendor = InstalledSoftwareIndex.vendorPrefix(of: bundleID) ?? bundleID
+            if sharedLibraryVendors.contains(vendor) {
+                return Candidate(
+                    groupKey: bundleID.lowercased(),
+                    displayName: bundleID,
+                    bundleID: bundleID,
+                    status: .unknown,
+                    reason: "Made by code from '\(vendor)' that many apps carry inside them, so it may be in use."
+                )
             }
-            // If vendor + product didn't match any installed app, it's a high-confidence orphan
-            let productPart = parts.last ?? cleaned
-            let prettyName = productPart
-                .replacingOccurrences(of: "-", with: " ")
-                .replacingOccurrences(of: "_", with: " ")
-                .capitalized
-            let groupKey = parts.prefix(3).joined(separator: ".")
-            return CandidateMatch(
-                groupKey: groupKey,
-                displayName: prettyName.isEmpty ? cleaned : prettyName,
-                bundleHint: cleaned,
-                confidence: .high,
-                rationale: "Bundle identifier '\(cleaned)' does not match any installed app (\(locationLabel))."
+            let product = components.dropFirst(vendor.split(separator: ".").count).first ?? components.last ?? bundleID
+            return Candidate(
+                groupKey: bundleID.lowercased(),
+                displayName: product
+                    .replacingOccurrences(of: "-", with: " ")
+                    .replacingOccurrences(of: "_", with: " ")
+                    .capitalized,
+                bundleID: bundleID,
+                status: .likelyOrphaned,
+                reason: "No installed app has the bundle ID '\(bundleID)', and none is from '\(vendor)'."
             )
         }
 
-        // Non-bundle-ID folder name: require stricter checks to avoid false positives
-        if installedIndex.appTokens.contains(norm) || installedIndex.vendorTokens.contains(norm) {
-            return nil
-        }
-        for token in installedIndex.appTokens where token.count >= 4 {
-            if norm.contains(token) || token.contains(norm) {
-                return nil
-            }
-        }
-        for part in cleaned.components(separatedBy: CharacterSet.alphanumerics.inverted) where part.count >= 3 {
-            let pLower = part.lowercased()
-            if protectedIdentifiers.contains(pLower) || installedIndex.appTokens.contains(pLower) {
-                return nil
-            }
-        }
-
-        return CandidateMatch(
-            groupKey: norm.isEmpty ? lower : norm,
+        guard !index.isInUse(name: cleaned) else { return nil }
+        return Candidate(
+            groupKey: "name:\(norm)",
             displayName: cleaned,
-            bundleHint: nil,
-            confidence: .review,
-            rationale: "No installed app matches '\(cleaned)' in \(locationLabel). Review before removing."
+            bundleID: nil,
+            status: .unknown,
+            reason: "No installed app matches '\(cleaned)', but the name doesn't say what made it."
         )
+    }
+
+    private static let topLevelDomains: Set<String> = [
+        "com", "org", "net", "io", "app", "dev", "co", "me", "ai", "edu", "gov", "info", "tv", "xyz", "tech", "sh",
+        "gg", "au", "at", "be", "br", "ca", "ch", "cn", "cz", "de", "dk", "es", "eu", "fi", "fr", "im", "in", "it",
+        "jp", "kr", "nl", "no", "nz", "pl", "ru", "se", "tw", "uk", "us"
+    ]
+
+    /// A full reverse-DNS name such as `com.vendor.app`. Shorter ones, such as `io.sentry`, are
+    /// often a library's folder shared by many apps.
+    static func isClearBundleID(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 3, topLevelDomains.contains(parts[0].lowercased()) else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        }
     }
 }

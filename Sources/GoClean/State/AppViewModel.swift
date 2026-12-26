@@ -246,14 +246,25 @@ public final class AppViewModel {
     // MARK: - Aggregated Telemetry
 
     public var totalOrphanBytes: UInt64 { orphanGroups.reduce(0) { $0 &+ $1.totalSize } }
+    /// Leaves out the Unknown groups, which may belong to something that is still in use.
+    public var likelyOrphanBytes: UInt64 {
+        orphanGroups.reduce(0) { $0 &+ ($1.status == .likelyOrphaned ? $1.totalSize : 0) }
+    }
     public var totalDevCacheBytes: UInt64 { devCacheItems.reduce(0) { $0 &+ $1.size } }
     public var totalDumpJunkBytes: UInt64 { dumpJunkItems.reduce(0) { $0 &+ $1.size } }
     public var totalLargeMediaBytes: UInt64 { largeMediaItems.reduce(0) { $0 &+ $1.size } }
     public var totalDuplicateWastedBytes: UInt64 { duplicateGroups.reduce(0) { $0 &+ $1.wastedSize } }
     public var totalStagedBytes: UInt64 { stagedItems.reduce(0) { $0 &+ $1.size } }
 
+    /// What a button that takes several items at once may stage out of `items`. Nothing while the
+    /// orphan scan runs, because it may be about to call some of them Unknown.
+    public func bulkSelectable(_ items: [CleanupItem]) -> [CleanupItem] {
+        isScanningOrphans ? [] : OrphanAppGroup.excludingUnknown(items, in: orphanGroups)
+    }
+
     public var totalReclaimableSmartBytes: UInt64 {
-        totalOrphanBytes &+ totalDevCacheBytes &+ totalDumpJunkBytes &+ totalDuplicateWastedBytes
+        likelyOrphanBytes &+ totalDuplicateWastedBytes &+
+            OrphanAppGroup.excludingUnknown(devCacheItems + dumpJunkItems, in: orphanGroups).reduce(0) { $0 &+ $1.size }
     }
 
     public func sidebarBadgeBytes(for section: SidebarSection) -> UInt64 {
@@ -890,7 +901,7 @@ public final class AppViewModel {
                 id: group.id,
                 appName: group.appName,
                 bundleHint: group.bundleHint,
-                confidence: group.confidence,
+                status: group.status,
                 rationale: group.rationale,
                 items: remaining
             )

@@ -361,6 +361,7 @@ public struct BucketHeaderView: View {
     public let isLoading: Bool
     public let onScan: () -> Void
     public let extraActionTitle: String?
+    public let isExtraActionDisabled: Bool
     public let onExtraAction: (() -> Void)?
 
     public init(
@@ -373,6 +374,7 @@ public struct BucketHeaderView: View {
         isLoading: Bool,
         onScan: @escaping () -> Void,
         extraActionTitle: String? = nil,
+        isExtraActionDisabled: Bool = false,
         onExtraAction: (() -> Void)? = nil
     ) {
         self.title = title
@@ -384,6 +386,7 @@ public struct BucketHeaderView: View {
         self.isLoading = isLoading
         self.onScan = onScan
         self.extraActionTitle = extraActionTitle
+        self.isExtraActionDisabled = isExtraActionDisabled
         self.onExtraAction = onExtraAction
     }
 
@@ -424,6 +427,7 @@ public struct BucketHeaderView: View {
                 if let extraActionTitle, let onExtraAction, itemCount > 0 {
                     Button(extraActionTitle, action: onExtraAction)
                         .buttonStyle(.bordered)
+                        .disabled(isExtraActionDisabled)
                 }
 
                 Button(action: onScan) {
