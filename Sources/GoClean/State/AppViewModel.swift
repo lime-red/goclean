@@ -246,6 +246,10 @@ public final class AppViewModel {
     // MARK: - Aggregated Telemetry
 
     public var totalOrphanBytes: UInt64 { orphanGroups.reduce(0) { $0 &+ $1.totalSize } }
+    /// Leaves out the Unknown groups, which may belong to something that is still in use.
+    public var likelyOrphanBytes: UInt64 {
+        orphanGroups.reduce(0) { $0 &+ ($1.status == .likelyOrphaned ? $1.totalSize : 0) }
+    }
     public var totalDevCacheBytes: UInt64 { devCacheItems.reduce(0) { $0 &+ $1.size } }
     public var totalDumpJunkBytes: UInt64 { dumpJunkItems.reduce(0) { $0 &+ $1.size } }
     public var totalLargeMediaBytes: UInt64 { largeMediaItems.reduce(0) { $0 &+ $1.size } }
@@ -253,7 +257,7 @@ public final class AppViewModel {
     public var totalStagedBytes: UInt64 { stagedItems.reduce(0) { $0 &+ $1.size } }
 
     public var totalReclaimableSmartBytes: UInt64 {
-        totalOrphanBytes &+ totalDevCacheBytes &+ totalDumpJunkBytes &+ totalDuplicateWastedBytes
+        likelyOrphanBytes &+ totalDevCacheBytes &+ totalDumpJunkBytes &+ totalDuplicateWastedBytes
     }
 
     public func sidebarBadgeBytes(for section: SidebarSection) -> UInt64 {
@@ -868,7 +872,7 @@ public final class AppViewModel {
                 id: group.id,
                 appName: group.appName,
                 bundleHint: group.bundleHint,
-                confidence: group.confidence,
+                status: group.status,
                 rationale: group.rationale,
                 items: remaining
             )

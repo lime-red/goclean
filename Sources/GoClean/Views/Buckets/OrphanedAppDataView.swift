@@ -2,11 +2,12 @@ import GoCleanCore
 import SwiftUI
 
 /// Displays leftover `~/Library` files belonging to uninstalled macOS applications,
-/// grouped by inferred app with confidence badges and expandable paths.
+/// grouped by inferred app, each marked Likely orphaned or Unknown with the reason and last change.
+/// Unknown items can only be collected one at a time.
 public struct OrphanedAppDataView: View {
     @Bindable public var viewModel: AppViewModel
     @State private var expandedGroupIDs: Set<String> = []
-    @State private var filterConfidence: ConfidenceLevel? = nil
+    @State private var filterStatus: OrphanStatus? = nil
     @State private var searchText = ""
 
     public init(viewModel: AppViewModel) {
@@ -15,7 +16,7 @@ public struct OrphanedAppDataView: View {
 
     private var filteredGroups: [OrphanAppGroup] {
         viewModel.orphanGroups.filter { group in
-            if let filterConfidence, group.confidence != filterConfidence {
+            if let filterStatus, group.status != filterStatus {
                 return false
             }
             if !searchText.isEmpty {
@@ -39,12 +40,9 @@ public struct OrphanedAppDataView: View {
                 itemCount: viewModel.orphanGroups.reduce(0) { $0 + $1.items.count },
                 isLoading: viewModel.isScanningOrphans,
                 onScan: { Task { await viewModel.scanOrphans() } },
-                extraActionTitle: "Stage All Safe",
+                extraActionTitle: "Collect Likely Orphaned",
                 onExtraAction: {
-                    let safeItems = viewModel.orphanGroups
-                        .filter { $0.confidence == .high }
-                        .flatMap(\.items)
-                    viewModel.stageItems(safeItems)
+                    viewModel.stageItems(viewModel.orphanGroups.flatMap(\.bulkSelectableItems))
                 }
             )
 
@@ -52,7 +50,7 @@ public struct OrphanedAppDataView: View {
                 EmptyBucketStateView(
                     systemImage: "app.dashed",
                     title: "Find Leftovers from Deleted Apps",
-                    description: "GoClean indexes every currently installed app bundle and CLI tool, then safely highlights unmatched ~/Library leftovers with confidence scores.",
+                    description: "GoClean indexes every currently installed app bundle and CLI tool, then lists the ~/Library leftovers that nothing installed accounts for, and why.",
                     actionTitle: "Scan for Orphaned Data",
                     accentColor: GoCleanTheme.accentViolet,
                     isLoading: viewModel.isScanningOrphans
@@ -100,13 +98,14 @@ public struct OrphanedAppDataView: View {
 
             Spacer()
 
-            Picker("Confidence", selection: $filterConfidence) {
-                Text("All (\(viewModel.orphanGroups.count))").tag(ConfidenceLevel?.none)
-                Text("Safe").tag(ConfidenceLevel?.some(.high))
-                Text("Review").tag(ConfidenceLevel?.some(.review))
-                Text("Danger").tag(ConfidenceLevel?.some(.danger))
+            Picker("Status", selection: $filterStatus) {
+                Text("All (\(viewModel.orphanGroups.count))").tag(OrphanStatus?.none)
+                ForEach(OrphanStatus.allCases, id: \.self) { status in
+                    Text(status.rawValue).tag(OrphanStatus?.some(status))
+                }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .frame(width: 290)
         }
     }
@@ -136,7 +135,7 @@ public struct OrphanedAppDataView: View {
                         HStack(spacing: 8) {
                             Text(group.appName)
                                 .font(.headline)
-                            ConfidenceBadge(level: group.confidence)
+                            OrphanStatusBadge(status: group.status)
                             if let hint = group.bundleHint {
                                 Text(hint)
                                     .font(.caption2.monospaced())
@@ -148,6 +147,12 @@ public struct OrphanedAppDataView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .help(group.rationale)
+                        if let changed = group.lastChanged {
+                            Text("Last changed \(changed.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Spacer()
@@ -161,19 +166,33 @@ public struct OrphanedAppDataView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Button {
-                        if allStaged {
-                            for item in group.items { viewModel.unstage(id: item.id) }
-                        } else {
-                            viewModel.stageItems(group.items)
+                    if group.bulkSelectableItems.isEmpty {
+                        Button(isExpanded ? "Hide" : "Review…") {
+                            if isExpanded {
+                                expandedGroupIDs.remove(group.id)
+                            } else {
+                                expandedGroupIDs.insert(group.id)
+                            }
                         }
-                    } label: {
-                        Label(allStaged ? "Staged" : "Collect All", systemImage: allStaged ? "checkmark.circle.fill" : "plus.circle.fill")
-                            .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("GoClean can't tell what made this, so look at each item and collect it on its own")
+                    } else {
+                        Button {
+                            if allStaged {
+                                for item in group.items { viewModel.unstage(id: item.id) }
+                            } else {
+                                viewModel.stageItems(group.bulkSelectableItems)
+                            }
+                        } label: {
+                            Label(allStaged ? "Staged" : "Collect All", systemImage: allStaged ? "checkmark.circle.fill" : "plus.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(allStaged ? GoCleanTheme.accentEmerald : GoCleanTheme.accentViolet)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(allStaged ? GoCleanTheme.accentEmerald : GoCleanTheme.accentViolet)
-                    .controlSize(.small)
                 }
 
                 if isExpanded {
@@ -234,5 +253,23 @@ public struct OrphanedAppDataView: View {
                 }
             }
         }
+    }
+}
+
+private struct OrphanStatusBadge: View {
+    let status: OrphanStatus
+
+    var body: some View {
+        let color = GoCleanTheme.color(for: status.confidence)
+        Label(status.rawValue, systemImage: status == .likelyOrphaned ? "app.dashed" : "questionmark.circle")
+            .font(.caption2.weight(.bold))
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+            .help(status == .likelyOrphaned
+                  ? "Named after an app that isn't installed, and nothing else installed is from the same developer"
+                  : "Nothing installed matches this name, but it may still belong to something you use")
     }
 }

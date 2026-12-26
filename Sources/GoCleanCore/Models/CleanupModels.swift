@@ -105,12 +105,24 @@ public struct CleanupItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// How sure the orphan search is that nothing installed owns some leftover data.
+public enum OrphanStatus: String, CaseIterable, Sendable, Hashable {
+    /// It is named with a clear bundle ID, and nothing installed matches it.
+    case likelyOrphaned = "Likely orphaned"
+    /// Nothing installed matches its name, but the name doesn't say what made it.
+    case unknown = "Unknown"
+
+    public var confidence: ConfidenceLevel {
+        self == .likelyOrphaned ? .medium : .review
+    }
+}
+
 /// Grouped orphaned app leftovers belonging to one inferred deleted application.
 public struct OrphanAppGroup: Identifiable, Hashable, Sendable {
     public let id: String
     public let appName: String
     public let bundleHint: String?
-    public let confidence: ConfidenceLevel
+    public let status: OrphanStatus
     public let rationale: String
     public let items: [CleanupItem]
 
@@ -118,18 +130,29 @@ public struct OrphanAppGroup: Identifiable, Hashable, Sendable {
         items.reduce(0) { $0 &+ $1.size }
     }
 
+    /// When anything in the group last changed.
+    public var lastChanged: Date? {
+        items.compactMap(\.lastModified).max()
+    }
+
+    /// What a button that takes several items at once may stage: nothing from an Unknown group,
+    /// whose items have to be picked one by one.
+    public var bulkSelectableItems: [CleanupItem] {
+        status == .likelyOrphaned ? items : []
+    }
+
     public init(
         id: String,
         appName: String,
         bundleHint: String?,
-        confidence: ConfidenceLevel,
+        status: OrphanStatus,
         rationale: String,
         items: [CleanupItem]
     ) {
         self.id = id
         self.appName = appName
         self.bundleHint = bundleHint
-        self.confidence = confidence
+        self.status = status
         self.rationale = rationale
         self.items = items.sorted { $0.size > $1.size }
     }

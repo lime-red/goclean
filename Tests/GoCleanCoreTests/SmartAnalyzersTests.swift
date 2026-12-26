@@ -47,21 +47,20 @@ final class SmartAnalyzersTests: XCTestCase {
         try fm.createDirectory(at: appleData, withIntermediateDirectories: true)
         try Data(repeating: 1, count: 16_384).write(to: appleData.appendingPathComponent("meta.bin"))
 
-        // 3. Orphaned deleted app data (MUST be flagged with high confidence)
+        // 3. Orphaned deleted app data (MUST be flagged as likely orphaned)
         let orphanData = appSupport.appendingPathComponent("com.ghostcorp.deletedwidget", isDirectory: true)
         try fm.createDirectory(at: orphanData, withIntermediateDirectories: true)
         try Data(repeating: 2, count: 32_768).write(to: orphanData.appendingPathComponent("cache.dat"))
 
         let analyzer = OrphanAppAnalyzer(
             homeDirectory: fakeHome,
-            applicationDirectories: [fakeApps],
-            includeCLIToolNames: false
+            sources: .init(applicationDirectories: [fakeApps])
         )
         let groups = await analyzer.analyze()
 
         XCTAssertEqual(groups.count, 1)
         XCTAssertEqual(groups.first?.bundleHint, "com.ghostcorp.deletedwidget")
-        XCTAssertEqual(groups.first?.confidence, .high)
+        XCTAssertEqual(groups.first?.status, .likelyOrphaned)
     }
 
     func testDevCacheAnalyzerDetectsNodeModulesRustTargetAndSwiftBuild() async throws {

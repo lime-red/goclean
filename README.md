@@ -41,7 +41,7 @@ Inspired by the speed and visual clarity of **DaisyDisk** and **SquirrelDisk**, 
 | Feature | What It Does |
 | --- | --- |
 | **Luminous Orbital Map + Treemap + List** | Concurrent POSIX (`opendir`/`readdir`/`fstatat`) APFS scanner measuring true physical allocated blocks (`st_blocks * 512`), ignoring dataless iCloud/FileProvider placeholders (`SF_DATALESS`), deduplicating hard links `(st_dev, st_ino)`, and streaming live results into interactive concentric orbital rings with hover telemetry and Quick Look (`Space`). |
-| **Orphaned App Data** | Indexes all installed `.app` bundles & CLI tools, scans `~/Library/{Application Support, Caches, Containers, Preferences, Saved Application State, HTTPStorages, WebKit, Logs, LaunchAgents}`, protects Apple/system identifiers, and groups deleted-app leftovers with confidence badges. |
+| **Orphaned App Data** | Indexes all installed `.app` bundles & CLI tools, scans `~/Library/{Application Support, Caches, Containers, Preferences, Saved Application State, HTTPStorages, WebKit, Logs, LaunchAgents}`, leaves out everything of Apple's and anything tied to an installed app, its helpers, app groups or developer, a launch agent or a running program, and marks the rest **Likely orphaned** or **Unknown** with the reason. Unknown items can only be collected one at a time. |
 | **Dev & App Caches** | Finds dormant `node_modules` (with age badges), `.next`/`.nuxt`, Xcode `DerivedData`, SwiftPM `.build`, Rust `target/` (verified by `Cargo.toml`), CocoaPods `Pods`, Gradle, Python `.venv`/`__pycache__`, global package caches (Homebrew, npm, pnpm, yarn, bun, pip, uv, cargo, go), and `~/Library/Caches`. |
 | **Dump & System Junk** | Surfaces crash/core/heap dumps (`.ips`, `.crash`, `.dmp`, `.core`, `.hprof`), old `.dmg`/`.pkg` installers in Downloads/Desktop, Xcode DeviceSupport/Archives, and bulky app logs. |
 | **Large Videos & Media** | Finds oversized videos & large user files with async Quick Look thumbnails (`QLThumbnailGenerator`), configurable size thresholds, and instant preview — hiding macOS system & Library files by default (and flagging them **Danger** if toggled on). |
@@ -56,7 +56,7 @@ Inspired by the speed and visual clarity of **DaisyDisk** and **SquirrelDisk**, 
 
 Every item across GoClean's Smart Cleanup categories is classified by `FileSafetyClassifier`:
 
-- **Safe** (Emerald): No-impact files that are automatically recreated or verified redundant (regenerable caches, crash dumps, dormant `node_modules`, verified duplicate copies, high-confidence orphaned leftovers).
+- **Safe** (Emerald): No-impact files that are automatically recreated or verified redundant (regenerable caches, crash dumps, dormant `node_modules`, verified duplicate copies).
 - **Likely Safe / Review** (Teal / Amber): User-owned files, installers, or Xcode Archives — preview before deleting.
 - **Danger** (Crimson): System/OS/protected paths (`/System`, `/usr`, `/Library`, `~/Library/Keychains`, bundles) or Homebrew formulae required by other installed packages. Critical OS roots are strictly blocked from deletion by `SafetyGuard`.
 
