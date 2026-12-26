@@ -89,6 +89,8 @@ public struct DuplicateFilesView: View {
                 chooseFolderAndScan()
             } label: {
                 Label("Folder: \(viewModel.duplicateScanRoot.lastPathComponent)", systemImage: "folder")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .buttonStyle(.bordered)
 
@@ -96,6 +98,7 @@ public struct DuplicateFilesView: View {
                 Text("Min Size:")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Picker("Min Size", selection: $viewModel.duplicateMinSizeMB) {
                     ForEach(minSizes, id: \.self) { mb in
                         Text("\(mb) MB").tag(mb)
@@ -103,7 +106,7 @@ public struct DuplicateFilesView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 220)
+                .fixedSize()
             }
 
             Spacer()
@@ -119,6 +122,7 @@ public struct DuplicateFilesView: View {
                     Label("Smart Select Duplicates", systemImage: "wand.and.stars")
                 }
                 .menuStyle(.borderedButton)
+                .fixedSize()
                 .tint(GoCleanTheme.accentSky)
             }
         }

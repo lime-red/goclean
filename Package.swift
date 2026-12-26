@@ -30,6 +30,11 @@ let package = Package(
             name: "GoCleanCoreTests",
             dependencies: ["GoCleanCore"],
             path: "Tests/GoCleanCoreTests"
+        ),
+        .testTarget(
+            name: "GoCleanTests",
+            dependencies: ["GoClean", "GoCleanCore"],
+            path: "Tests/GoCleanTests"
         )
     ]
 )

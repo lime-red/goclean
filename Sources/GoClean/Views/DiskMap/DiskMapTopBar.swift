@@ -80,7 +80,6 @@ private struct DiskMapModePicker: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(width: 260)
         .fixedSize()
     }
 }

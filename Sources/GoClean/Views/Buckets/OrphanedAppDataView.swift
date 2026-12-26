@@ -106,7 +106,7 @@ public struct OrphanedAppDataView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 290)
+            .fixedSize()
         }
     }
 

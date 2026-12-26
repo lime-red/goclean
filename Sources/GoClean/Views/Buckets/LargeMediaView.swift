@@ -79,42 +79,21 @@ public struct LargeMediaView: View {
 
     private var controlStrip: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 14) {
-                Toggle("Videos Only", isOn: $viewModel.largeMediaVideosOnly)
-                    .toggleStyle(.switch)
-                    .onChange(of: viewModel.largeMediaVideosOnly) { _, _ in
-                        Task { await viewModel.scanLargeMedia() }
-                    }
-
-                Divider().frame(height: 18)
-
-                Toggle("Show System Files", isOn: $viewModel.largeMediaIncludeSystemFiles)
-                    .toggleStyle(.switch)
-                    .help("Off by default. When enabled, system & Library files appear flagged with a red Danger badge.")
-                    .onChange(of: viewModel.largeMediaIncludeSystemFiles) { _, _ in
-                        Task { await viewModel.scanLargeMedia() }
-                    }
-
-                Divider().frame(height: 18)
-
-                HStack(spacing: 8) {
-                    Text("Min Size:")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("Min Size", selection: $viewModel.largeMediaThresholdMB) {
-                        ForEach(thresholds, id: \.self) { mb in
-                            Text(mb >= 1024 ? "1 GB" : "\(mb) MB").tag(mb)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 310)
-                    .onChange(of: viewModel.largeMediaThresholdMB) { _, _ in
-                        Task { await viewModel.scanLargeMedia() }
-                    }
+            // On one row if it fits, otherwise on two.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) {
+                    scopeToggles
+                    Divider().frame(height: 18)
+                    minSizePicker
+                    Spacer(minLength: 0)
                 }
-
-                Spacer()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 14) {
+                        scopeToggles
+                        Spacer(minLength: 0)
+                    }
+                    minSizePicker
+                }
             }
 
             if !viewModel.largeMediaItems.isEmpty {
@@ -128,6 +107,46 @@ public struct LargeMediaView: View {
                     }
                     Spacer()
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scopeToggles: some View {
+        Toggle("Videos Only", isOn: $viewModel.largeMediaVideosOnly)
+            .toggleStyle(.switch)
+            .fixedSize()
+            .onChange(of: viewModel.largeMediaVideosOnly) { _, _ in
+                Task { await viewModel.scanLargeMedia() }
+            }
+
+        Divider().frame(height: 18)
+
+        Toggle("Show System Files", isOn: $viewModel.largeMediaIncludeSystemFiles)
+            .toggleStyle(.switch)
+            .fixedSize()
+            .help("Off by default. When enabled, system & Library files appear flagged with a red Danger badge.")
+            .onChange(of: viewModel.largeMediaIncludeSystemFiles) { _, _ in
+                Task { await viewModel.scanLargeMedia() }
+            }
+    }
+
+    private var minSizePicker: some View {
+        HStack(spacing: 8) {
+            Text("Min Size:")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Picker("Min Size", selection: $viewModel.largeMediaThresholdMB) {
+                ForEach(thresholds, id: \.self) { mb in
+                    Text(mb >= 1024 ? "1 GB" : "\(mb) MB").tag(mb)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .onChange(of: viewModel.largeMediaThresholdMB) { _, _ in
+                Task { await viewModel.scanLargeMedia() }
             }
         }
     }
