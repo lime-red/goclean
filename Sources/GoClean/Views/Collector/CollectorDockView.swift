@@ -69,6 +69,7 @@ public struct CollectorDockView: View {
                                     .background(Color.primary.opacity(0.08), in: Capsule())
                             }
                             Text("\(ByteFormatting.string(from: viewModel.totalStagedBytes)) staged for cleanup")
+                                .lineLimit(1)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -90,6 +91,7 @@ public struct CollectorDockView: View {
                 Button("Clear") {
                     viewModel.clearCollector()
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
                 .disabled(viewModel.isExecutingCleanup)
 
@@ -98,6 +100,7 @@ public struct CollectorDockView: View {
                 } label: {
                     Label("Erase…", systemImage: "flame.fill")
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .disabled(viewModel.isExecutingCleanup)
@@ -115,6 +118,7 @@ public struct CollectorDockView: View {
                         Label("Move to Trash", systemImage: "trash.fill")
                     }
                 }
+                .fixedSize()
                 .buttonStyle(.borderedProminent)
                 .tint(GoCleanTheme.accentCoral)
                 .controlSize(.large)

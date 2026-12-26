@@ -63,40 +63,16 @@ public struct OverviewView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: 620, alignment: .leading)
 
-                    HStack(spacing: 10) {
-                        Button {
-                            viewModel.startDiskScan(url: FileManager.default.homeDirectoryForCurrentUser)
-                        } label: {
-                            Label("Scan Home Folder", systemImage: "house.fill")
+                    // On one row if they fit, otherwise on two.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            diskScanButtons
+                            otherScanButtons
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(GoCleanTheme.accentTeal)
-                        .controlSize(.large)
-
-                        Button {
-                            viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
-                        } label: {
-                            Label("Full Disk Scan", systemImage: "internaldrive.fill")
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) { diskScanButtons }
+                            HStack(spacing: 10) { otherScanButtons }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-
-                        Button {
-                            viewModel.pickCustomFolderAndScan()
-                        } label: {
-                            Label("Choose Folder…", systemImage: "folder.badge.plus")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-
-                        Button {
-                            viewModel.runSmartScanAll()
-                        } label: {
-                            Label("Smart Scan All", systemImage: "sparkles")
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(GoCleanTheme.accentIndigo)
-                        .controlSize(.large)
                     }
                     .padding(.top, 4)
                 }
@@ -129,6 +105,50 @@ public struct OverviewView: View {
         }
     }
 
+    @ViewBuilder
+    private var diskScanButtons: some View {
+        Button {
+            viewModel.startDiskScan(url: FileManager.default.homeDirectoryForCurrentUser)
+        } label: {
+            Label("Scan Home Folder", systemImage: "house.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(GoCleanTheme.accentTeal)
+        .controlSize(.large)
+        .fixedSize()
+
+        Button {
+            viewModel.startDiskScan(url: URL(fileURLWithPath: "/"))
+        } label: {
+            Label("Full Disk Scan", systemImage: "internaldrive.fill")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private var otherScanButtons: some View {
+        Button {
+            viewModel.pickCustomFolderAndScan()
+        } label: {
+            Label("Choose Folder…", systemImage: "folder.badge.plus")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .fixedSize()
+
+        Button {
+            viewModel.runSmartScanAll()
+        } label: {
+            Label("Smart Scan All", systemImage: "sparkles")
+        }
+        .buttonStyle(.bordered)
+        .tint(GoCleanTheme.accentIndigo)
+        .controlSize(.large)
+        .fixedSize()
+    }
+
     // MARK: - Full Disk Access Callout
 
     private var fullDiskAccessBanner: some View {
@@ -153,17 +173,20 @@ public struct OverviewView: View {
                 } label: {
                     Label("Reveal App", systemImage: "folder")
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
 
                 Button("Open Settings") {
                     viewModel.openFullDiskAccessSettings()
                 }
+                .fixedSize()
                 .buttonStyle(.borderedProminent)
                 .tint(GoCleanTheme.accentAmber)
 
                 Button("Recheck") {
                     viewModel.refreshEnvironment()
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
             }
         }

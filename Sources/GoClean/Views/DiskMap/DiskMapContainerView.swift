@@ -30,6 +30,10 @@ public struct DiskMapContainerView: View {
 
             if let zoomNode = viewModel.currentZoomNode ?? viewModel.rootNode {
                 mainWorkspace(zoomNode: zoomNode)
+                    // A split view that touches the sidebar extends underneath it, and then adds the
+                    // sidebar's width to the map's minimum, which pushes the window's content out of
+                    // both its sides. Not touching it is enough.
+                    .padding(.leading, WindowLayout.mapLeadingInset)
                     .overlay(alignment: .top) {
                         if viewModel.showScanClickHint {
                             Label("Folders open when the scan finishes", systemImage: "hourglass")
@@ -73,6 +77,7 @@ public struct DiskMapContainerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(mounts.count == 1 ? "1 folder was not scanned" : "\(mounts.count) folders were not scanned")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
                 Text("\(names)\(more). Click one in the list to scan it into these results.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -85,6 +90,7 @@ public struct DiskMapContainerView: View {
                 Button("Show Locations") {
                     viewModel.zoomTo(node: root)
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
@@ -92,6 +98,7 @@ public struct DiskMapContainerView: View {
                 Button("Rescan Including Network & Cloud Mounts") {
                     viewModel.rescanIncludingNetworkMounts()
                 }
+                .fixedSize()
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
@@ -119,11 +126,11 @@ public struct DiskMapContainerView: View {
                 )
                 .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .modifier(UnreadableFolders(zoomNode: zoomNode))
-                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-                .padding(12)
+                .frame(minWidth: WindowLayout.mapMinWidth, maxWidth: .infinity, maxHeight: .infinity)
+                .padding(WindowLayout.mapPadding)
 
                 inspectorList(for: zoomNode)
-                    .frame(minWidth: 330, idealWidth: 380, maxWidth: 480)
+                    .frame(minWidth: WindowLayout.inspectorMinWidth, idealWidth: 380, maxWidth: 480)
             }
 
         case .treemap:
@@ -137,11 +144,11 @@ public struct DiskMapContainerView: View {
                 )
                 .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
                 .modifier(UnreadableFolders(zoomNode: zoomNode))
-                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-                .padding(12)
+                .frame(minWidth: WindowLayout.mapMinWidth, maxWidth: .infinity, maxHeight: .infinity)
+                .padding(WindowLayout.mapPadding)
 
                 inspectorList(for: zoomNode)
-                    .frame(minWidth: 330, idealWidth: 380, maxWidth: 480)
+                    .frame(minWidth: WindowLayout.inspectorMinWidth, idealWidth: 380, maxWidth: 480)
             }
 
         case .list:
@@ -167,6 +174,7 @@ public struct DiskMapContainerView: View {
                         Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     if let note = zoomNode.unreadableNote {
                         Label(note, systemImage: "lock.fill")
@@ -213,6 +221,7 @@ public struct DiskMapContainerView: View {
                     } label: {
                         Label(goesBack ? "Back" : "Up",
                               systemImage: goesBack ? "chevron.backward" : "arrow.up.left")
+                            .fixedSize()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

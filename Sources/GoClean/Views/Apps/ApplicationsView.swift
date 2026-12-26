@@ -68,23 +68,23 @@ public struct ApplicationsView: View {
 
                 HSplitView {
                     appListPane
-                        .frame(minWidth: 360, maxWidth: .infinity)
+                        .frame(minWidth: WindowLayout.appListMinWidth, maxWidth: .infinity)
 
                     if let app = selectedApp {
                         appDetailInspector(app)
-                            .frame(minWidth: 360, idealWidth: 420, maxWidth: 520)
+                            .frame(minWidth: WindowLayout.appDetailMinWidth, idealWidth: 420, maxWidth: 520)
                     } else {
                         ContentUnavailableView(
                             "Select an Application",
                             systemImage: "app.badge.checkmark",
                             description: Text("Inspect total disk footprint, Homebrew dependencies, and associated ~/Library leftovers.")
                         )
-                        .frame(minWidth: 360, idealWidth: 420)
+                        .frame(minWidth: WindowLayout.appDetailMinWidth, idealWidth: 420)
                     }
                 }
             }
         }
-        .padding(20)
+        .padding(WindowLayout.bucketPadding)
         .confirmationDialog(
             "Uninstall \(appPendingUninstall?.name ?? "Application")?",
             isPresented: Binding(
@@ -144,7 +144,7 @@ public struct ApplicationsView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search apps, casks, formulae, CLIs…", text: $searchText)
+                TextField("Search apps and tools…", text: $searchText)
                     .textFieldStyle(.plain)
             }
             .padding(.horizontal, 10)
@@ -181,6 +181,12 @@ public struct ApplicationsView: View {
 
     // MARK: - App List
 
+    @ViewBuilder
+    private func appBadges(_ app: InstalledApplication) -> some View {
+        SourceBadge(source: app.source)
+        ConfidenceBadge(level: app.reverseDependencies.isEmpty ? .high : .danger)
+    }
+
     private var appListPane: some View {
         ScrollView {
             LazyVStack(spacing: 6) {
@@ -203,21 +209,25 @@ public struct ApplicationsView: View {
                                         Text(ver)
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
                                 }
 
-                                HStack(spacing: 6) {
-                                    SourceBadge(source: app.source)
-                                    ConfidenceBadge(level: app.reverseDependencies.isEmpty ? .high : .danger)
-                                    if !app.associatedFiles.isEmpty {
-                                        Text("+\(app.associatedFiles.count) data")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                // The number of data items goes first when there isn't room for all.
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 6) {
+                                        appBadges(app)
+                                        if !app.associatedFiles.isEmpty {
+                                            Text("+\(app.associatedFiles.count) data")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize()
+                                        }
                                     }
+                                    HStack(spacing: 6) { appBadges(app) }
                                 }
                             }
-
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(ByteFormatting.string(from: app.totalFootprint))
@@ -229,6 +239,7 @@ public struct ApplicationsView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            .fixedSize()
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)

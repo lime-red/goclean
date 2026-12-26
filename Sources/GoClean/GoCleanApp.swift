@@ -22,7 +22,7 @@ struct GoCleanApp: App {
     var body: some Scene {
         WindowGroup("GoClean") {
             MainSplitView(viewModel: viewModel)
-                .frame(minWidth: 1120, minHeight: 720)
+                .keepsWindowAtMinimumSize()
                 .onAppear {
                     viewModel.applyAppearance()
                 }

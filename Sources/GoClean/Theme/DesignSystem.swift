@@ -314,6 +314,7 @@ public struct ConfidenceBadge: View {
             Text(level.rawValue)
                 .font(.caption2.weight(.bold))
         }
+        .fixedSize()
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(color.opacity(level == .danger ? 0.22 : 0.14), in: Capsule())
@@ -343,6 +344,7 @@ public struct SourceBadge: View {
         let color = GoCleanTheme.color(for: source)
         Label(source.rawValue, systemImage: GoCleanTheme.icon(for: source))
             .font(.caption2.weight(.semibold))
+            .fixedSize()
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.14), in: Capsule())
@@ -405,9 +407,12 @@ public struct BucketHeaderView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.title2.weight(.bold))
+                        .lineLimit(1)
                     Text(subtitle)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .help(subtitle)
                 }
 
                 Spacer()
@@ -421,11 +426,13 @@ public struct BucketHeaderView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize()
                     .padding(.trailing, 6)
                 }
 
                 if let extraActionTitle, let onExtraAction, itemCount > 0 {
                     Button(extraActionTitle, action: onExtraAction)
+                        .fixedSize()
                         .buttonStyle(.bordered)
                         .disabled(isExtraActionDisabled)
                 }
@@ -441,6 +448,7 @@ public struct BucketHeaderView: View {
                         Label(itemCount > 0 ? "Rescan" : "Scan Now", systemImage: "arrow.clockwise")
                     }
                 }
+                .fixedSize()
                 .buttonStyle(.borderedProminent)
                 .tint(accentColor)
                 .disabled(isLoading)

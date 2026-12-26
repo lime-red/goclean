@@ -14,7 +14,11 @@ public struct MainSplitView: View {
     public var body: some View {
         NavigationSplitView {
             sidebarContent
-                .navigationSplitViewColumnWidth(min: 234, ideal: 258, max: 300)
+                .navigationSplitViewColumnWidth(
+                    min: WindowLayout.sidebarWidth.lowerBound,
+                    ideal: WindowLayout.sidebarIdealWidth,
+                    max: WindowLayout.sidebarWidth.upperBound
+                )
         } detail: {
             // The footer sits below the content rather than in a safe-area inset: AppKit-backed views
             // such as HSplitView ignore the inset, which let lists scroll underneath the footer.
@@ -136,6 +140,7 @@ public struct MainSplitView: View {
                 Text("Move to Trash is default")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(GoCleanTheme.accentEmerald)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 7)
