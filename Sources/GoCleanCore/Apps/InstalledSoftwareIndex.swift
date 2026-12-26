@@ -135,6 +135,16 @@ public struct InstalledSoftwareIndex: Sendable {
         return false
     }
 
+    /// Whether this very app is installed: unlike `isInUse`, its developer's other apps don't count.
+    public func isInstalled(bundleID: String) -> Bool {
+        bundleIDs.contains(bundleID.lowercased()) || isRegistered(bundleID)
+    }
+
+    /// Whether a program with this name is running.
+    public func isRunning(program: String) -> Bool {
+        runningNames.contains(Self.normalized(program))
+    }
+
     /// Whether a plain folder name such as "Adobe" matches installed software.
     public func isInUse(name: String) -> Bool {
         let token = Self.normalized(name)

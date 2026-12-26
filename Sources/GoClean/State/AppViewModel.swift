@@ -165,6 +165,8 @@ public final class AppViewModel {
     public var hasScannedOrphans: Bool = false
 
     public var devCacheItems: [CleanupItem] = []
+    /// Not counted as reclaimable: some are in use, and others hold caches already listed above.
+    public var homeDotfolders: [HomeDotfolder] = []
     public var isScanningDevCaches: Bool = false
     public var hasScannedDevCaches: Bool = false
 
@@ -254,7 +256,7 @@ public final class AppViewModel {
     public var totalDumpJunkBytes: UInt64 { dumpJunkItems.reduce(0) { $0 &+ $1.size } }
     public var totalLargeMediaBytes: UInt64 { largeMediaItems.reduce(0) { $0 &+ $1.size } }
     public var totalDuplicateWastedBytes: UInt64 { duplicateGroups.reduce(0) { $0 &+ $1.wastedSize } }
-    public var totalStagedBytes: UInt64 { stagedItems.reduce(0) { $0 &+ $1.size } }
+    public var totalStagedBytes: UInt64 { HomeDotfolder.totalBytes(of: stagedItems) }
 
     /// What a button that takes several items at once may stage out of `items`. Nothing while the
     /// orphan scan runs, because it may be about to call some of them Unknown.
@@ -641,8 +643,11 @@ public final class AppViewModel {
         guard !isScanningDevCaches else { return }
         isScanningDevCaches = true
         let analyzer = DevCacheAnalyzer()
+        async let dotfolders = HomeDotfolderAnalyzer().analyze()
         let results = await analyzer.analyze(existingTree: rootNode)
-        devCacheItems = results
+        homeDotfolders = await dotfolders
+        devCacheItems = HomeDotfolder.removingDotfolders(from: results)
+        unstageIneligibleDotfolders()
         hasScannedDevCaches = true
         isScanningDevCaches = false
     }
@@ -823,6 +828,16 @@ public final class AppViewModel {
         alertMessage = "\(what) taken out of the Collector: GoClean is no longer allowed to read what is inside."
     }
 
+    /// Takes home folders out of the Collector when the latest scan says they can't be collected:
+    /// their app is back, or a protected folder now links into them.
+    private func unstageIneligibleDotfolders() {
+        let items = HomeDotfolder.noLongerStageable(among: stagedItems, current: homeDotfolders)
+        guard let first = items.first else { return }
+        items.forEach { unstage(id: $0.id) }
+        let what = items.count == 1 ? "\(first.displayName) was" : "\(first.displayName) and \(items.count - 1) more were"
+        alertMessage = "\(what) taken out of the Collector: the latest scan no longer shows that the app is gone."
+    }
+
     public func unstage(id: String) {
         stagedItems.removeAll { $0.id == id }
         cleanupFailureReasons[id] = nil
@@ -893,9 +908,12 @@ public final class AppViewModel {
         }
         pruneZoomHistory()
 
-        // Prune bucket results
+        // Prune bucket results, and what was inside a deleted folder with it
+        func wasDeleted(_ path: String) -> Bool {
+            deletedPaths.contains(path) || deletedPaths.containsFolder(above: path)
+        }
         orphanGroups = orphanGroups.compactMap { group in
-            let remaining = group.items.filter { !deletedPaths.contains($0.id) }
+            let remaining = group.items.filter { !wasDeleted($0.id) }
             guard !remaining.isEmpty else { return nil }
             return OrphanAppGroup(
                 id: group.id,
@@ -906,14 +924,12 @@ public final class AppViewModel {
                 items: remaining
             )
         }
-        devCacheItems.removeAll { deletedPaths.contains($0.id) }
-        dumpJunkItems.removeAll { deletedPaths.contains($0.id) }
-        largeMediaItems.removeAll { deletedPaths.contains($0.id) }
-        duplicateGroups = duplicateGroups.compactMap { group in
-            let remaining = group.files.filter { !deletedPaths.contains($0.id) }
-            guard remaining.count >= 2 else { return nil }
-            return DuplicateGroup(sha256: group.sha256, fileSize: group.fileSize, files: remaining)
-        }
+        devCacheItems.removeAll { wasDeleted($0.id) }
+        homeDotfolders.removeAll { wasDeleted($0.id) }
+        dumpJunkItems.removeAll { wasDeleted($0.id) }
+        largeMediaItems.removeAll { wasDeleted($0.id) }
+        // Smart Select must never keep a copy that is gone and collect the last one that isn't.
+        duplicateGroups = duplicateGroups.compactMap { $0.removing(where: wasDeleted) }
     }
 
     public func openFullDiskAccessSettings() {
