@@ -118,6 +118,7 @@ public struct DiskMapContainerView: View {
                     onStageNode: { viewModel.stageNode($0) }
                 )
                 .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
+                .modifier(UnreadableFolders(zoomNode: zoomNode))
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -135,6 +136,7 @@ public struct DiskMapContainerView: View {
                     onStageNode: { viewModel.stageNode($0) }
                 )
                 .help(viewModel.isScanningDisk ? "Folders open when the scan finishes" : "")
+                .modifier(UnreadableFolders(zoomNode: zoomNode))
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 .padding(12)
 
@@ -157,9 +159,21 @@ public struct DiskMapContainerView: View {
                     Text(zoomNode.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if zoomNode.isUnreadable {
+                        Label("No access", systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(zoomNode.children.count.formatted()) entries • \(ByteFormatting.string(from: zoomNode.physicalSize)) on this Mac")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let note = zoomNode.unreadableNote {
+                        Label(note, systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Their contents aren't counted in the size of this folder.")
+                    }
                     let tally = zoomNode.cloudTally
                     if tally.cloudOnlyFiles > 0 {
                         let online = ByteFormatting.string(from: tally.cloudOnlyBytes)
@@ -296,6 +310,62 @@ public struct DiskMapContainerView: View {
     }
 }
 
+extension FileNode {
+    /// "Includes 3 folders it couldn't read", or nil when the whole folder was read.
+    fileprivate var unreadableNote: String? {
+        guard unreadableFolderCount > 0 else { return nil }
+        return unreadableFolderCount == 1
+            ? "Includes 1 folder it couldn't read"
+            : "Includes \(unreadableFolderCount.formatted()) folders it couldn't read"
+    }
+}
+
+/// Shows on a map what it can't draw to scale: a strip naming the folders the scan couldn't read,
+/// or a "No Access" notice in place of the map when the open folder is one of them.
+private struct UnreadableFolders: ViewModifier {
+    let zoomNode: FileNode
+    private static let maxNamed = 3
+
+    func body(content: Content) -> some View {
+        if zoomNode.isUnreadable {
+            ContentUnavailableView(
+                "No Access",
+                systemImage: "lock.fill",
+                description: Text("GoClean isn't allowed to read \(zoomNode.name), so its size is unknown.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 8) {
+                content
+                let unreadable = zoomNode.children.filter(\.isUnreadable)
+                if !unreadable.isEmpty {
+                    strip(unreadable)
+                }
+            }
+        }
+    }
+
+    private func strip(_ folders: [FileNode]) -> some View {
+        let names = folders.prefix(Self.maxNamed).map(\.name).joined(separator: ", ")
+        let more = folders.count > Self.maxNamed ? " and \((folders.count - Self.maxNamed).formatted()) more" : ""
+        return HStack(spacing: 6) {
+            Image(systemName: "lock.fill")
+            Text("No access")
+                .fontWeight(.semibold)
+                .fixedSize()
+            Text("\(names)\(more)")
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .help("GoClean isn't allowed to read these folders. Their size is unknown, so they aren't drawn or counted.")
+    }
+}
+
 private struct FileInspectorRow: View {
     let node: FileNode
     let parentTotal: UInt64
@@ -311,6 +381,7 @@ private struct FileInspectorRow: View {
         case .network: return "network"
         case .fuse, .cloudStorage: return "cloud"
         case .localVolume: return "externaldrive"
+        case nil where node.isUnreadable: return "lock.fill"
         case nil: return node.isDirectory ? "folder.fill" : (node.isCloudPlaceholder ? "cloud" : "doc.fill")
         }
     }
@@ -359,22 +430,39 @@ private struct FileInspectorRow: View {
                     }
                 }
 
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.06))
-                        Capsule()
-                            .fill(accentColor.opacity(0.75))
-                            .frame(width: max(3, geo.size.width * fraction))
-                    }
+                if let note = node.unreadableNote {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help("Their contents aren't counted in the size of this folder.")
                 }
-                .frame(height: 4)
+
+                if !node.isUnreadable {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(0.06))
+                            Capsule()
+                                .fill(accentColor.opacity(0.75))
+                                .frame(width: max(3, geo.size.width * fraction))
+                        }
+                    }
+                    .frame(height: 4)
+                }
             }
 
             Spacer(minLength: 4)
 
-            Text(node.unscannedMount == nil ? ByteFormatting.string(from: node.physicalSize) : "—")
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
+            if node.isUnreadable {
+                Text("No access")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .help("GoClean isn't allowed to read this folder, so its size is unknown and isn't counted.")
+            } else {
+                Text(node.hasKnownSize ? ByteFormatting.string(from: node.physicalSize) : "—")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
 
             HStack(spacing: 4) {
                 Button {
@@ -403,7 +491,7 @@ private struct FileInspectorRow: View {
                         .foregroundStyle(isStaged ? GoCleanTheme.accentEmerald : accentColor)
                 }
                 .buttonStyle(.plain)
-                .disabled(node.unscannedMount != nil)
+                .disabled(!node.canBeStaged)
                 .help(isStaged ? "Remove from Collector" : "Stage in Collector")
             }
         }

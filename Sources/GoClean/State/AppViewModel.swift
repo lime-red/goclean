@@ -747,6 +747,10 @@ public final class AppViewModel {
             alertMessage = "\(node.name) is a mount point that wasn't scanned, so it can't be staged. Scan it on its own first."
             return
         }
+        guard node.canBeStaged else {
+            alertMessage = "GoClean isn't allowed to read \(node.name), so it can't tell what is inside or how big it is, and it can't be staged."
+            return
+        }
         let classifier = FileSafetyClassifier()
         let evaluated = classifier.classify(
             url: node.url,
