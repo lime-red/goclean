@@ -167,7 +167,7 @@ public struct InstalledSoftwareIndex: Sendable {
         "addressbook", "callhistorydb", "callhistorytransactions", "familycircle", "gamekit", "geoservices",
         "mobilesync", "passkit", "photossearch", "syncservices", "amsdatamigratortool", "animoji", "baseband",
         "clipboardappicons", "diagnosticreportsfornewhardware", "energykit", "fsckhfs", "jetpackcache", "knowledge",
-        "privacypreservingmeasurement", "sesstorage", "tokenbucketratelimiter"
+        "mbuseragent", "privacypreservingmeasurement", "sesstorage", "tokenbucketratelimiter"
     ]
 
     // MARK: - Names

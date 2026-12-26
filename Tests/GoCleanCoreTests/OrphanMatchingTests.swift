@@ -37,6 +37,7 @@ final class OrphanMatchingTests: XCTestCase {
         try data("Logs/fsck_hfs.log")
         try data("Caches/EnergyKit")
         try data("Preferences/org.cups.PrintingPrefs.plist")
+        try data("Preferences/mbuseragent.plist")
         try data("Group Containers/group.com.apple.notes")
         let system = base.appendingPathComponent("libexec", isDirectory: true)
         try file(system.appendingPathComponent("icloudmailagent"))
@@ -101,10 +102,12 @@ final class OrphanMatchingTests: XCTestCase {
         try data("Application Support/com.faraway.game")
         try data("Caches/com.faraway.game.helper")
         try data("Caches/com.gone.game")
+        try data("Application Support/com.faraway.daily.log")
+        try data("Preferences/com.faraway.daily.log.plist")
 
         try data("Caches/net.shortid.helper")
 
-        let names = await listed(isRegistered: { ["com.faraway.game", "net.shortid"].contains($0) })
+        let names = await listed(isRegistered: { ["com.faraway.game", "net.shortid", "com.faraway.daily.log"].contains($0) })
         XCTAssertEqual(names, ["com.gone.game": .likelyOrphaned])
     }
 
@@ -173,13 +176,14 @@ final class OrphanMatchingTests: XCTestCase {
         try data("Caches/io.github.bob.editor")
         try data("Caches/io.github.bob.editor.ShipIt")
         try data("Application Support/io.github.bob.player")
+        try data("Application Support/io.github.bob")
         try data("Application Support/com.gonevendor.suite.one")
         try data("Application Support/com.gonevendor.suite.two")
 
         let groups = await analyze()
         let counts = Dictionary(uniqueKeysWithValues: groups.map { ($0.bundleHint ?? "", $0.items.count) })
         XCTAssertEqual(counts, [
-            "io.github.bob.editor": 3, "io.github.bob.player": 1,
+            "io.github.bob.editor": 3, "io.github.bob.player": 1, "io.github.bob": 1,
             "com.gonevendor.suite.one": 1, "com.gonevendor.suite.two": 1
         ])
         XCTAssertEqual(groups.first { $0.bundleHint == "io.github.bob.editor" }?.appName, "Editor")
@@ -228,7 +232,7 @@ final class OrphanMatchingTests: XCTestCase {
 
     /// Lists this Mac's real leftovers, in the CI machine only: elsewhere it could make macOS ask
     /// for access to other apps' data.
-    func testDryListingOnTheBuildMachineHasNothingOfApples() async throws {
+    func testDryListingOnTheBuildMachineIsEmpty() async throws {
         guard let artifacts = ProcessInfo.processInfo.environment["CI_ARTIFACTS"] else {
             throw XCTSkip("only on the build machine")
         }
@@ -242,11 +246,8 @@ final class OrphanMatchingTests: XCTestCase {
         print("== orphan dry listing\n\(listing)\n== end of listing")
         try listing.write(toFile: artifacts + "/orphan-listing.txt", atomically: true, encoding: .utf8)
 
-        for item in groups.flatMap(\.items) {
-            let name = item.displayName.lowercased()
-            XCTAssertFalse(name.contains("com.apple") || name.contains("icloud"), item.id)
-            XCTAssertFalse(["clouddocs", "diagnosticreports", "mobilesync"].contains(name), item.id)
-        }
+        // No app has ever been removed from this machine, so whatever is listed is macOS's own or in use.
+        XCTAssertTrue(groups.isEmpty, listing)
     }
 
     // MARK: - Helpers

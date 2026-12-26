@@ -98,7 +98,7 @@ public struct OrphanAppAnalyzer: Sendable {
 
             // The data of an orphan's helpers (com.vendor.app.ShipIt) goes with the orphan itself.
             for key in groups.keys.sorted(by: { $0.count > $1.count }) {
-                guard let parent = groups.keys.first(where: { key.hasPrefix($0 + ".") }),
+                guard let parent = Self.appID(ofHelper: key), groups[parent] != nil,
                       let helper = groups.removeValue(forKey: key) else { continue }
                 groups[parent]?.items += helper.items
             }
@@ -139,6 +139,15 @@ public struct OrphanAppAnalyzer: Sendable {
         return metadata?["MCMMetadataIdentifier"] as? String
     }
 
+    /// `com.vendor.app` for `com.vendor.app.ShipIt`, or nil for an ID that isn't clearly a helper's.
+    /// Any other longer ID may be another app: `io.github.bob.editor` isn't a part of `io.github.bob`.
+    private static func appID(ofHelper id: String) -> String? {
+        for suffix in [".shipit", ".helper", ".launcher", ".updater", ".loginitem"] where id.hasSuffix(suffix) {
+            return String(id.dropLast(suffix.count))
+        }
+        return nil
+    }
+
     private static let fileSuffixes = [".savedstate", ".plist", ".lssharedfilelist", ".binarycookies", ".log"]
 
     /// Makers of code that many apps carry inside them (image caches, crash reporters, analytics).
@@ -153,6 +162,8 @@ public struct OrphanAppAnalyzer: Sendable {
     private static func evaluateCandidate(name: String, index: InstalledSoftwareIndex) -> Candidate? {
         var cleaned = name
         while let suffix = fileSuffixes.first(where: { cleaned.lowercased().hasSuffix($0) }) {
+            // An app's own ID can end like this too.
+            if index.isInUse(bundleID: cleaned) { return nil }
             cleaned = String(cleaned.dropLast(suffix.count))
         }
         let lower = cleaned.lowercased()

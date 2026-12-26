@@ -29,6 +29,7 @@ public struct DumpAndJunkView: View {
                 isLoading: viewModel.isScanningDumps,
                 onScan: { Task { await viewModel.scanDumpAndJunk() } },
                 extraActionTitle: "Collect Safe Items",
+                isExtraActionDisabled: viewModel.isScanningOrphans,
                 onExtraAction: {
                     let safe = filteredItems.filter { $0.confidence == .high }
                     viewModel.stageItems(viewModel.bulkSelectable(safe))

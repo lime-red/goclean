@@ -27,7 +27,7 @@ public struct DevCachesView: View {
     }
 
     private var filteredBytes: UInt64 {
-        viewModel.bulkSelectable(filteredItems).reduce(0) { $0 &+ $1.size }
+        OrphanAppGroup.excludingUnknown(filteredItems, in: viewModel.orphanGroups).reduce(0) { $0 &+ $1.size }
     }
 
     public var body: some View {
@@ -42,6 +42,7 @@ public struct DevCachesView: View {
                 isLoading: viewModel.isScanningDevCaches,
                 onScan: { Task { await viewModel.scanDevCaches() } },
                 extraActionTitle: "Collect Filtered (\(ByteFormatting.string(from: filteredBytes)))",
+                isExtraActionDisabled: viewModel.isScanningOrphans,
                 onExtraAction: {
                     viewModel.stageItems(viewModel.bulkSelectable(filteredItems))
                 }
