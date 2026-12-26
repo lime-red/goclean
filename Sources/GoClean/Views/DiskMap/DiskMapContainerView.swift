@@ -175,7 +175,14 @@ public struct DiskMapContainerView: View {
                             .help("Their contents aren't counted in the size of this folder.")
                     }
                     let tally = zoomNode.cloudTally
-                    if tally.cloudOnlyFiles > 0 {
+                    if tally.cloudOnlyFiles > 0, tally.unscannedFolders > 0 {
+                        // Some folders inside weren't scanned, so "all" or "x of y" can't be claimed.
+                        Label("\(tally.cloudOnlyFiles.formatted()) cloud-only \(tally.cloudOnlyFiles == 1 ? "file" : "files") in what was scanned • \(ByteFormatting.string(from: tally.cloudOnlyBytes)) online",
+                              systemImage: "cloud")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(GoCleanTheme.accentSky)
+                            .help("Cloud-only files take no space on this Mac. Some folders inside weren't scanned, so there may be more.")
+                    } else if tally.cloudOnlyFiles > 0 {
                         let online = ByteFormatting.string(from: tally.cloudOnlyBytes)
                         let total = tally.cloudOnlyFiles + tally.downloadedFiles
                         Label(tally.downloadedFiles == 0
@@ -491,7 +498,7 @@ private struct FileInspectorRow: View {
                         .foregroundStyle(isStaged ? GoCleanTheme.accentEmerald : accentColor)
                 }
                 .buttonStyle(.plain)
-                .disabled(!node.canBeStaged)
+                .disabled(!isStaged && !node.canBeStaged) // a staged item can always be taken out
                 .help(isStaged ? "Remove from Collector" : "Stage in Collector")
             }
         }

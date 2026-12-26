@@ -353,6 +353,10 @@ public final class ConcurrentScanEngine: Sendable {
                             physicalSize: snap.bytes,
                             logicalSize: snap.bytes,
                             fileCount: snap.files,
+                            isUnreadable: rootNode.isUnreadable,
+                            unreadableFolderCount: topLevel.reduce(0) {
+                                $0 + ($1.isUnreadable ? 1 : $1.unreadableInside)
+                            },
                             rootBaseURL: standardized
                         )
                         liveRoot.children = directChildNodes
@@ -371,6 +375,7 @@ public final class ConcurrentScanEngine: Sendable {
                                     unscannedMount: child.unscannedMount,
                                     isUnreadable: totals?.isUnreadable ?? false,
                                     unreadableFolderCount: totals?.unreadableInside ?? 0,
+                                    isAwaitingScan: totals.map { !$0.hasBeenOpened } ?? false,
                                     parent: liveRoot
                                 )
                             }
@@ -520,6 +525,8 @@ public final class ConcurrentScanEngine: Sendable {
             var files = 0
             /// Directories of this folder queued or being read; zero means the folder is done.
             var pendingDirectories = 1
+            /// The scan has got to the folder itself, whether or not it could be read.
+            var hasBeenOpened = false
             /// The folder itself couldn't be read.
             var isUnreadable = false
             /// Folders inside it that couldn't be read.
@@ -549,6 +556,8 @@ public final class ConcurrentScanEngine: Sendable {
                 totals[topLevelIndex].bytes &+= bytes
                 totals[topLevelIndex].files += files
                 totals[topLevelIndex].pendingDirectories += newSubdirectories - 1
+                // The folder itself is always the first of its directories to be read.
+                totals[topLevelIndex].hasBeenOpened = true
             }
         }
 

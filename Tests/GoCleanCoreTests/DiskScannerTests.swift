@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import GoCleanCore
+import os
 import XCTest
 
 final class DiskScannerTests: XCTestCase {
@@ -171,6 +172,70 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertTrue(b.replaceChild(old, with: try XCTUnwrap(rescan.rootNode)))
         XCTAssertEqual(root.unreadableFolderCount, 0)
         XCTAssertGreaterThan(root.physicalSize, 0)
+    }
+
+    /// Pauses a one-worker scan part-way, so the live tree has folders in every state.
+    func testLiveTreeNeverOffersAnUnreadableFolderForStaging() async throws {
+        try XCTSkipIf(getuid() == 0, "root can read every folder")
+        for i in 0..<10 {
+            try makeFolder("home\(i)/Library/CloudStorage/Provider")
+            try makeFolder("home\(i)/locked")
+            try lock("home\(i)/locked")
+            try makeFolder("locked\(i)")
+            try lock("locked\(i)")
+        }
+        // The scan asks about each cloud folder it meets; hold it at the fifth.
+        let seen = OSAllocatedUnfairLock(initialState: Set<String>())
+        let gate = DispatchSemaphore(value: 0)
+        let engine = ConcurrentScanEngine(cloudMarker: { path in
+            let count = seen.withLock { $0.insert(path); return $0.count }
+            if count == 5 {
+                _ = gate.wait(timeout: .now() + 10)
+                gate.signal() // later calls for the same folder pass straight through
+            }
+            return .absent
+        })
+
+        var checkedWhilePaused = false
+        var final: ScanProgress?
+        for try await progress in engine.scan(url: tempDir, maxConcurrency: 1) {
+            if progress.isComplete { final = progress; continue }
+            let root = try XCTUnwrap(progress.rootNode)
+            for child in root.children where child.name.hasPrefix("locked") {
+                XCTAssertFalse(child.canBeStaged, child.name)
+                XCTAssertTrue(child.isUnreadable || child.isAwaitingScan, child.name)
+            }
+            XCTAssertEqual(
+                root.unreadableFolderCount,
+                root.children.reduce(0) { $0 + ($1.isUnreadable ? 1 : $1.unreadableFolderCount) }
+            )
+            if !checkedWhilePaused, seen.withLock({ $0.count }) == 5 {
+                checkedWhilePaused = true
+                // Four homes are done, each with a locked folder inside; others haven't been opened.
+                XCTAssertGreaterThanOrEqual(root.unreadableFolderCount, 4)
+                XCTAssertTrue(root.children.contains { $0.isAwaitingScan })
+                XCTAssertTrue(root.children.contains { $0.name.hasPrefix("home") && $0.canBeStaged })
+                gate.signal()
+            }
+        }
+        XCTAssertTrue(checkedWhilePaused)
+        let root = try XCTUnwrap(final?.rootNode)
+        XCTAssertEqual(root.unreadableFolderCount, 20)
+        XCTAssertFalse(root.children.contains { $0.isAwaitingScan })
+    }
+
+    func testFindsStagedPathsThatBecameUnreadable() async throws {
+        try XCTSkipIf(getuid() == 0, "root can read every folder")
+        try makeFolder("a/locked", bytes: 4_096)
+        try makeFolder("a/open", bytes: 4_096)
+        try lock("a/locked")
+        let progress = try await finalScan(of: tempDir)
+        let root = try XCTUnwrap(progress.rootNode)
+        let base = root.url.standardizedFileURL.path
+        XCTAssertEqual(
+            root.unreadablePaths(among: ["\(base)/a/open", "\(base)/a/locked", "\(base)/gone", "/elsewhere"]),
+            ["\(base)/a/locked"]
+        )
     }
 
     func testFolderWithUnreadableContentsIsNotCalledCloudOnly() {

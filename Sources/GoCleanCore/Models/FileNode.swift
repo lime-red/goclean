@@ -119,6 +119,9 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     /// Folders anywhere inside this one that the scan wasn't allowed to read, not counting itself.
     /// Kept by `finalizeTree()` and the edits below.
     public private(set) var unreadableFolderCount: Int
+    /// True in a running scan's live tree for a folder the scan hasn't opened yet, so it isn't known
+    /// whether it can be read. Stays true in the tree a stopped scan leaves behind.
+    public let isAwaitingScan: Bool
     public weak var parent: FileNode?
     public var children: [FileNode]
     /// Totals for the whole subtree of a directory, kept by `finalizeTree()` and the edits below.
@@ -140,6 +143,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         unscannedMount: MountKind? = nil,
         isUnreadable: Bool = false,
         unreadableFolderCount: Int = 0,
+        isAwaitingScan: Bool = false,
         parent: FileNode? = nil,
         children: [FileNode] = [],
         rootBaseURL: URL? = nil
@@ -156,6 +160,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         self.unscannedMount = unscannedMount
         self.isUnreadable = isUnreadable
         self.unreadableFolderCount = unreadableFolderCount
+        self.isAwaitingScan = isAwaitingScan
         self.parent = parent
         self.children = children
         self.rootBaseURL = rootBaseURL
@@ -216,7 +221,12 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     }
 
     /// Whether this item may be staged for deletion. Never when its contents are unknown.
-    public var canBeStaged: Bool { hasKnownSize }
+    public var canBeStaged: Bool { hasKnownSize && !isAwaitingScan }
+
+    /// The ones of `paths` that this tree shows as folders the scan couldn't read.
+    public func unreadablePaths(among paths: [String]) -> [String] {
+        paths.filter { descendant(atPath: $0)?.isUnreadable == true }
+    }
 
     /// How many unreadable folders this node adds to its parent's `unreadableFolderCount`.
     private var unreadableContribution: Int {
