@@ -69,6 +69,24 @@ final class WindowLayoutTests: XCTestCase {
         }
     }
 
+    func testLastCopyWarningFitsTheSmallestWindow() async throws {
+        let viewModel = try await sampleViewModel()
+        viewModel.stagedItems += viewModel.duplicateGroups[0].files.map { $0.asCleanupItem() }
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+        let window = makeWindow(viewModel, size: WindowLayout.windowMinSize)
+        defer { window.close() }
+        for section in SidebarSection.allCases {
+            viewModel.selectedSection = section
+            await settle(window)
+            window.setContentSize(WindowLayout.windowMinSize)
+            await settle(window)
+            XCTAssertEqual(window.contentLayoutRect.size, WindowLayout.windowMinSize, "\(section)")
+            if section == .duplicates || section == .diskMap {
+                try savePicture(of: window, name: "last-copy-\(section)")
+            }
+        }
+    }
+
     func testWindowRestoredTooSmallIsEnlarged() async throws {
         let window = makeWindow(AppViewModel(), size: CGSize(width: 700, height: 400))
         defer { window.close() }

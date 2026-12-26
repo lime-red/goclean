@@ -65,6 +65,11 @@ extension Set<String> {
         }
         return false
     }
+
+    /// Whether `path` is in this set of paths, itself or through a folder it is inside of.
+    public func covers(_ path: String) -> Bool {
+        contains(path) || containsFolder(above: path)
+    }
 }
 
 /// Lists the hidden folders in the home folder, and says which belong to an app or tool that is

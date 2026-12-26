@@ -183,7 +183,16 @@ public final class AppViewModel {
     public var largeMediaVideosOnly: Bool = true
     public var largeMediaIncludeSystemFiles: Bool = false
 
-    public var duplicateGroups: [DuplicateGroup] = []
+    public var duplicateGroups: [DuplicateGroup] = [] {
+        didSet {
+            knownCopies.add(duplicateGroups)
+            updateLastCopyWarning()
+        }
+    }
+    /// Outlives `duplicateGroups`, which only has the latest scan.
+    @ObservationIgnored private var knownCopies = KnownCopies()
+    /// What was deleted since the latest duplicate scan started, which may have seen it before that.
+    @ObservationIgnored private var deletedDuringDuplicateScan: Set<String> = []
     public var isScanningDuplicates: Bool = false
     public var hasScannedDuplicates: Bool = false
     public var duplicateMinSizeMB: Int = 1
@@ -197,7 +206,11 @@ public final class AppViewModel {
     public var hasScannedApps: Bool = false
 
     // MARK: - Collector Staging Tray State
-    public var stagedItems: [CleanupItem] = []
+    public var stagedItems: [CleanupItem] = [] {
+        didSet { updateLastCopyWarning() }
+    }
+    /// Set when emptying the Collector would leave no copy of a file that Duplicate Files has found.
+    public private(set) var lastCopyWarning: LastCopyWarning?
     public var isCollectorExpanded: Bool = false
     public var isExecutingCleanup: Bool = false
     public var lastCleanupResult: CleanupExecutionResult?
@@ -690,6 +703,7 @@ public final class AppViewModel {
         let target = (root ?? duplicateScanRoot).standardizedFileURL
         duplicateScanRoot = target
         duplicateScanTask?.cancel()
+        deletedDuringDuplicateScan = []
         isScanningDuplicates = true
         duplicateProgress = DuplicateScanProgress(
             stage: "Starting duplicate scan…",
@@ -711,7 +725,7 @@ public final class AppViewModel {
                         }
                     }
                 )
-                self.duplicateGroups = groups
+                try await self.publishDuplicates(groups)
                 self.hasScannedDuplicates = true
                 self.isScanningDuplicates = false
             } catch is CancellationError {
@@ -723,6 +737,26 @@ public final class AppViewModel {
         }
     }
 
+    /// Shows what a scan found, without the copies that have been deleted or changed since it saw them.
+    func publishDuplicates(_ groups: [DuplicateGroup]) async throws {
+        let known = {
+            var copies = knownCopies
+            copies.add(groups)
+            return copies
+        }()
+        let gone = await Task.detached { known.missingOrChanged() }.value
+        try Task.checkCancellation()
+
+        // Read again: the Collector may have been emptied while the disk was checked.
+        let deleted = deletedDuringDuplicateScan
+        knownCopies.add(groups)
+        knownCopies.forget(where: deleted.covers)
+        knownCopies.setGone(gone)
+        duplicateGroups = groups.compactMap { group in
+            group.removing { gone.contains($0) || deleted.covers($0) }
+        }
+    }
+
     public func cancelDuplicateScan() {
         duplicateScanTask?.cancel()
         duplicateScanTask = nil
@@ -730,7 +764,10 @@ public final class AppViewModel {
     }
 
     public func smartStageDuplicates(strategy: DuplicateSelectionStrategy) {
-        let selected = DuplicateFinder.selectDuplicates(in: duplicateGroups, strategy: strategy)
+        // Choose among the copies that aren't collected yet, so that one of those is always kept.
+        let collected = stagedPaths
+        let groups = duplicateGroups.compactMap { $0.removing(where: collected.covers) }
+        let selected = DuplicateFinder.selectDuplicates(in: groups, strategy: strategy)
         stageItems(selected)
     }
 
@@ -745,6 +782,13 @@ public final class AppViewModel {
     }
 
     // MARK: - Collector Staging Tray
+
+    public var stagedPaths: Set<String> { Set(stagedItems.map(\.id)) }
+
+    private func updateLastCopyWarning() {
+        let warning = LastCopyWarning(copies: knownCopies, collectedPaths: stagedPaths)
+        if warning != lastCopyWarning { lastCopyWarning = warning }
+    }
 
     public func isStaged(url: URL) -> Bool {
         let key = url.standardizedFileURL.path
@@ -795,21 +839,22 @@ public final class AppViewModel {
     }
 
     public func stageItems(_ items: [CleanupItem]) {
-        var existingIDs = Set(stagedItems.map(\.id))
+        var staged = stagedItems
+        var existingIDs = stagedPaths
         var blockedReasons: [String] = []
 
         for item in items {
             if existingIDs.contains(item.id) { continue }
             switch safetyGuard.validate(url: item.url) {
             case .allowed:
-                stagedItems.append(item)
+                staged.append(item)
                 existingIDs.insert(item.id)
             case .blocked(let reason):
                 blockedReasons.append(reason)
             }
         }
 
-        stagedItems.sort { $0.size > $1.size }
+        stagedItems = staged.sorted { $0.size > $1.size }
 
         if let firstBlock = blockedReasons.first {
             alertMessage = "Protected path skipped: \(firstBlock)"
@@ -909,9 +954,7 @@ public final class AppViewModel {
         pruneZoomHistory()
 
         // Prune bucket results, and what was inside a deleted folder with it
-        func wasDeleted(_ path: String) -> Bool {
-            deletedPaths.contains(path) || deletedPaths.containsFolder(above: path)
-        }
+        let wasDeleted = deletedPaths.covers
         orphanGroups = orphanGroups.compactMap { group in
             let remaining = group.items.filter { !wasDeleted($0.id) }
             guard !remaining.isEmpty else { return nil }
@@ -928,6 +971,8 @@ public final class AppViewModel {
         homeDotfolders.removeAll { wasDeleted($0.id) }
         dumpJunkItems.removeAll { wasDeleted($0.id) }
         largeMediaItems.removeAll { wasDeleted($0.id) }
+        knownCopies.forget(where: wasDeleted)
+        deletedDuringDuplicateScan.formUnion(deletedPaths)
         // Smart Select must never keep a copy that is gone and collect the last one that isn't.
         duplicateGroups = duplicateGroups.compactMap { $0.removing(where: wasDeleted) }
     }
