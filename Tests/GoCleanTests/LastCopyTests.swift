@@ -111,4 +111,40 @@ final class LastCopyTests: XCTestCase {
         viewModel.stageItems([folderItem("Two")])
         XCTAssertEqual(viewModel.lastCopyWarning?.files.map(\.id), [files[1].id])
     }
+
+    func testTakingOutACopyThatIsMissingKeepsTheWarning() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        let files = viewModel.duplicateGroups[0].files
+        viewModel.stageItems(files.map { $0.asCleanupItem() })
+        try FileManager.default.removeItem(at: files[1].url)
+        try await scan(viewModel, "Unrelated")
+        viewModel.unstage(id: files[1].id)
+        XCTAssertEqual(viewModel.lastCopyWarning?.files.map(\.id), [files[0].id])
+    }
+
+    func testAScanDoesNotBringBackACopyDeletedWhileItRan() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two", "Three"])
+        let groups = viewModel.duplicateGroups
+        let files = groups[0].files
+        viewModel.stageItems([files[1].asCleanupItem()])
+        await viewModel.executeCollector(mode: .permanentErase)
+        // Put back, so that the disk looks as it did when the scan checked it, just before the cleanup.
+        try Data("same".utf8).write(to: files[1].url)
+        try FileManager.default.setAttributes([.modificationDate: files[1].modificationDate!], ofItemAtPath: files[1].url.path)
+
+        try await viewModel.publishDuplicates(groups)
+        XCTAssertEqual(viewModel.duplicateGroups[0].files.map(\.id), [files[0].id, files[2].id])
+        viewModel.stageItems([folderItem("One"), folderItem("Three")])
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+    }
+
+    func testAScanLeavesOutACopyThatIsGoneWhenItEnds() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        let groups = viewModel.duplicateGroups
+        try FileManager.default.removeItem(at: groups[0].files[1].url)
+        try await viewModel.publishDuplicates(groups)
+        XCTAssertTrue(viewModel.duplicateGroups.isEmpty)
+        viewModel.stageItems([folderItem("One")])
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+    }
 }

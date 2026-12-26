@@ -242,6 +242,8 @@ public struct KnownCopies: Sendable {
     private struct Copy: Sendable {
         let sha256: String
         let file: DuplicateFileEntry
+        /// Found missing or changed since. It never counts as a copy that is left.
+        var isGone = false
     }
     private var copies: [String: Copy] = [:]
 
@@ -255,6 +257,11 @@ public struct KnownCopies: Sendable {
 
     public mutating func forget(where isGone: (String) -> Bool) {
         copies = copies.filter { !isGone($0.key) }
+    }
+
+    /// Records what `missingOrChanged()` found.
+    public mutating func setGone(_ paths: Set<String>) {
+        for path in copies.keys { copies[path]?.isGone = paths.contains(path) }
     }
 
     /// The paths that no longer hold the file that was found there. Reads the disk.
@@ -274,7 +281,7 @@ public struct KnownCopies: Sendable {
         var kept: Set<String> = []
         for (path, copy) in copies {
             if !collectedPaths.covers(path) {
-                kept.insert(copy.sha256)
+                if !copy.isGone { kept.insert(copy.sha256) }
             } else if collected[copy.sha256].map({ path < $0.id }) ?? true {
                 collected[copy.sha256] = copy.file
             }

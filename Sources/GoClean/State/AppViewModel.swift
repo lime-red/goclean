@@ -191,6 +191,8 @@ public final class AppViewModel {
     }
     /// Outlives `duplicateGroups`, which only has the latest scan.
     @ObservationIgnored private var knownCopies = KnownCopies()
+    /// What was deleted since the latest duplicate scan started, which may have seen it before that.
+    @ObservationIgnored private var deletedDuringDuplicateScan: Set<String> = []
     public var isScanningDuplicates: Bool = false
     public var hasScannedDuplicates: Bool = false
     public var duplicateMinSizeMB: Int = 1
@@ -701,6 +703,7 @@ public final class AppViewModel {
         let target = (root ?? duplicateScanRoot).standardizedFileURL
         duplicateScanRoot = target
         duplicateScanTask?.cancel()
+        deletedDuringDuplicateScan = []
         isScanningDuplicates = true
         duplicateProgress = DuplicateScanProgress(
             stage: "Starting duplicate scan…",
@@ -722,13 +725,7 @@ public final class AppViewModel {
                         }
                     }
                 )
-                // A copy that was deleted or changed elsewhere can't count as one that is left.
-                let known = self.knownCopies
-                let gone = await Task.detached { known.missingOrChanged() }.value
-                try Task.checkCancellation()
-                let collected = self.stagedPaths
-                self.knownCopies.forget { gone.contains($0) && !collected.covers($0) }
-                self.duplicateGroups = groups
+                try await self.publishDuplicates(groups)
                 self.hasScannedDuplicates = true
                 self.isScanningDuplicates = false
             } catch is CancellationError {
@@ -737,6 +734,26 @@ public final class AppViewModel {
                 self.isScanningDuplicates = false
                 self.alertMessage = "Duplicate scan failed: \(error.localizedDescription)"
             }
+        }
+    }
+
+    /// Shows what a scan found, without the copies that have been deleted or changed since it saw them.
+    func publishDuplicates(_ groups: [DuplicateGroup]) async throws {
+        let known = {
+            var copies = knownCopies
+            copies.add(groups)
+            return copies
+        }()
+        let gone = await Task.detached { known.missingOrChanged() }.value
+        try Task.checkCancellation()
+
+        // Read again: the Collector may have been emptied while the disk was checked.
+        let deleted = deletedDuringDuplicateScan
+        knownCopies.add(groups)
+        knownCopies.forget(where: deleted.covers)
+        knownCopies.setGone(gone)
+        duplicateGroups = groups.compactMap { group in
+            group.removing { gone.contains($0) || deleted.covers($0) }
         }
     }
 
@@ -955,6 +972,7 @@ public final class AppViewModel {
         dumpJunkItems.removeAll { wasDeleted($0.id) }
         largeMediaItems.removeAll { wasDeleted($0.id) }
         knownCopies.forget(where: wasDeleted)
+        deletedDuringDuplicateScan.formUnion(deletedPaths)
         // Smart Select must never keep a copy that is gone and collect the last one that isn't.
         duplicateGroups = duplicateGroups.compactMap { $0.removing(where: wasDeleted) }
     }
