@@ -224,6 +224,54 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertFalse(root.children.contains { $0.isAwaitingScan })
     }
 
+    /// Switches the cloud folders off while a one-worker scan is held at an ordinary folder, then
+    /// looks at the live tree again once the worker has gone past them.
+    func testLocationSwitchedOffBeforeItWasReadCannotBeStaged() async throws {
+        let count = 20
+        var clouds = Set<String>()
+        for i in 0..<count {
+            try makeFolder("Library/CloudStorage/cloud\(i)", bytes: 4_096)
+            clouds.insert(tempDir.appendingPathComponent("Library/CloudStorage/cloud\(i)").standardizedFileURL.path)
+            try makeFolder("Library/CloudStorage/home\(i)/Library/CloudStorage/Provider")
+        }
+        let selection = LocationSelection(clouds)
+        let held = OSAllocatedUnfairLock(initialState: Set<String>())
+        let gate = DispatchSemaphore(value: 0)
+        let engine = ConcurrentScanEngine(cloudMarker: { path in
+            guard path.hasSuffix("/Provider") else {
+                return path.contains("/cloud") ? .present("com.example.fileprovider/x") : .absent
+            }
+            let (isNew, reached) = held.withLock { seen -> (Bool, Int) in
+                let isNew = seen.insert(path).inserted
+                return (isNew, seen.count)
+            }
+            if isNew, reached == 1 { selection.paths = [] }
+            if isNew, reached == count { _ = gate.wait(timeout: .now() + 10) }
+            return .absent
+        })
+
+        var checkedWhilePaused = false
+        let scan = engine.scan(
+            url: tempDir.appendingPathComponent("Library/CloudStorage"),
+            options: ScanOptions(includedLocations: clouds),
+            selection: selection,
+            maxConcurrency: 1
+        )
+        for try await progress in scan {
+            if progress.isComplete || checkedWhilePaused { continue }
+            guard held.withLock({ $0.count }) == count else { continue }
+            checkedWhilePaused = true
+            let live = try XCTUnwrap(progress.rootNode).children.filter { $0.name.hasPrefix("cloud") }
+            XCTAssertEqual(live.count, count)
+            XCTAssertTrue(live.contains { $0.isAwaitingScan })
+            for folder in live where folder.physicalSize == 0 {
+                XCTAssertFalse(folder.canBeStaged, folder.name)
+            }
+            gate.signal()
+        }
+        XCTAssertTrue(checkedWhilePaused)
+    }
+
     func testFindsStagedPathsThatBecameUnreadable() async throws {
         try XCTSkipIf(getuid() == 0, "root can read every folder")
         try makeFolder("a/locked", bytes: 4_096)

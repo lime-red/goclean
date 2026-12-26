@@ -561,6 +561,12 @@ public final class ConcurrentScanEngine: Sendable {
             }
         }
 
+        /// Records a directory taken off the queue without being read. A top-level folder skipped
+        /// like this keeps counting as not opened, so it can't be staged.
+        func skipDirectory(topLevelIndex: Int) {
+            topLevelLock.withLock { $0[topLevelIndex].pendingDirectories -= 1 }
+        }
+
         func topLevelTotals() -> [TopLevelTotals] {
             topLevelLock.withLock { $0 }
         }
@@ -756,7 +762,7 @@ public final class ConcurrentScanEngine: Sendable {
         while let item = queue.pop() {
             // A location switched off mid-scan isn't read any further; the scan drops it at the end.
             if let location = item.location, !boundary.crosses(into: location.kind, path: location.path) {
-                state.finishDirectory(topLevelIndex: item.topLevelIndex, bytes: 0, files: 0, newSubdirectories: 0)
+                state.skipDirectory(topLevelIndex: item.topLevelIndex)
                 queue.finishedOne()
                 continue
             }
