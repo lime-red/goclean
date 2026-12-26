@@ -320,6 +320,11 @@ public struct MountTable: Sendable {
         byPath[path]
     }
 
+    /// Whether something is mounted on `path` or anywhere inside it, hidden mounts included.
+    func hasMount(atOrBelow path: String) -> Bool {
+        byPath.keys.contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
+
     public var isEmpty: Bool { byPath.isEmpty }
 }
 

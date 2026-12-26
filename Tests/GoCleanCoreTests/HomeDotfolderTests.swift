@@ -25,7 +25,7 @@ final class HomeDotfolderTests: XCTestCase {
     func testEveryFolderInTheTableIsOfferedOnceItsAppIsGone() async throws {
         let expected = [
             ".android", ".vscode", ".gradle", ".cargo", ".rustup", ".npm", ".nvm", ".m2", ".cocoapods", ".docker",
-            ".cursor", ".pyenv"
+            ".cursor", ".pyenv", ".pnpm-store"
         ]
         for name in expected { try folder(name) }
 
@@ -107,6 +107,100 @@ final class HomeDotfolderTests: XCTestCase {
         XCTAssertNil(found.first?.owner)
     }
 
+    func testNodeVersionsInstalledWithNvmKeepItInUse() async throws {
+        // Homebrew keeps nvm.sh outside ~/.nvm, and nvm is a shell function, not a program.
+        try file(home.appendingPathComponent(".nvm/versions/node/v22.0.0/bin/node"))
+        let found = await analyze()
+        XCTAssertEqual(statuses(found), [".nvm": .inUse])
+    }
+
+    func testCocoaPodsInstalledAsAUserGemIsInUse() async throws {
+        try folder(".cocoapods")
+        for gems in [".gem/ruby/3.3.0", ".local/share/gem/ruby/3.4.0", ".rvm/gems/ruby-3.3.0"] {
+            let pod = home.appendingPathComponent(gems).appendingPathComponent("bin/pod")
+            try file(pod)
+            let live = HomeDotfolderAnalyzer.ToolLocations.live(home: home)
+            // Only the made-up home folder's part, whatever is installed on this Mac.
+            let inHome = live.commandDirectories.filter { $0.path.contains(base.lastPathComponent) }
+            let found = await analyze(commandDirectories: inHome)
+            XCTAssertEqual(statuses(found)[".cocoapods"], .inUse, gems)
+            try FileManager.default.removeItem(at: pod)
+        }
+        let found = await analyze(commandDirectories: [])
+        XCTAssertEqual(statuses(found)[".cocoapods"], .appNotFound)
+    }
+
+    func testEmptyFoldersAreListedButUnreadableOnesAreNot() async throws {
+        for name in [".gradle", ".mystery", ".npm"] {
+            try FileManager.default.createDirectory(at: home.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let locked = home.appendingPathComponent(".npm").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked) }
+        let found = await analyze()
+        XCTAssertEqual(statuses(found), [".gradle": .appNotFound, ".mystery": .unknown])
+        XCTAssertTrue(found.allSatisfy { $0.details.lastModified != nil })
+    }
+
+    func testFoldersThatAreOrHoldMountsAreNotListed() async throws {
+        for name in [".remote", ".gradle", ".gradle-other", ".cursor"] { try folder(name) }
+        let mounts = MountTable(mounts: [
+            MountInfo(mountPath: home.path + "/.remote", fsType: "smbfs", isLocal: false, isBrowsable: false),
+            MountInfo(mountPath: "/System/Volumes/Data" + home.path + "/.gradle/share", fsType: "macfuse", isLocal: false),
+            MountInfo(mountPath: "/", fsType: "apfs", isLocal: true)
+        ])
+        let found = await analyze(mounts: mounts)
+        XCTAssertEqual(statuses(found), [".gradle-other": .unknown, ".cursor": .appNotFound])
+    }
+
+    // MARK: - Together with the other rows
+
+    func testCacheRowsForADotfolderItselfAreLeftOut() {
+        func item(_ path: String) -> CleanupItem {
+            CleanupItem(url: home.appendingPathComponent(path), size: 1, bucket: .devAndAppCaches, confidence: .high, isDirectory: true)
+        }
+        let kept = HomeDotfolder.removingDotfolders(
+            from: [item(".pnpm-store"), item(".gradle"), item(".gradle/caches"), item("Code/.gradle"), item("Library/Caches/pip")],
+            home: home
+        )
+        XCTAssertEqual(kept.map(\.id), [".gradle/caches", "Code/.gradle", "Library/Caches/pip"].map { home.path + "/" + $0 })
+    }
+
+    func testCollectedFolderIsNoLongerStageableOnceItsAppIsBackOrItIsProtected() async throws {
+        for name in [".vscode", ".cursor", ".gradle"] { try folder(name) }
+        let first = await analyze()
+        let other = CleanupItem(url: home.appendingPathComponent(".mystery/cache"), size: 1, bucket: .devAndAppCaches, confidence: .high)
+        let staged = first.compactMap(\.stageableItem) + [other]
+        XCTAssertEqual(staged.count, 4)
+        XCTAssertEqual(HomeDotfolder.noLongerStageable(among: staged, current: first), [])
+
+        try app("Visual Studio Code", id: "com.microsoft.VSCode")
+        try link(".config", to: ".cursor")
+        let second = await analyze()
+        let dropped = HomeDotfolder.noLongerStageable(among: staged, current: second)
+        XCTAssertEqual(Set(dropped.map(\.displayName)), [".vscode", ".cursor"])
+    }
+
+    func testCacheInsideACollectedFolderIsCountedOnce() async throws {
+        try folder(".npm")
+        let found = await analyze()
+        let npm = try XCTUnwrap(found.first?.stageableItem)
+        func cache(_ path: String) -> CleanupItem {
+            CleanupItem(url: home.appendingPathComponent(path), size: 1_000, bucket: .devAndAppCaches, confidence: .high)
+        }
+        XCTAssertEqual(HomeDotfolder.totalBytes(of: [cache(".npm/_cacache"), npm, cache(".npmother/cache")]), npm.size + 1_000)
+        XCTAssertEqual(HomeDotfolder.totalBytes(of: [cache(".npm/_cacache"), cache(".npm")]), 2_000)
+    }
+
+    func testFindingAFolderAbove() {
+        let folders: Set<String> = ["/Users/me/.npm"]
+        XCTAssertTrue(folders.containsFolder(above: "/Users/me/.npm/_cacache/tmp"))
+        XCTAssertFalse(folders.containsFolder(above: "/Users/me/.npm"))
+        XCTAssertFalse(folders.containsFolder(above: "/Users/me/.npmother/x"))
+        XCTAssertFalse(folders.containsFolder(above: ""))
+        XCTAssertFalse(Set<String>().containsFolder(above: "/Users/me/.npm/x"))
+    }
+
     // MARK: - Protected
 
     private let requiredProtected = [
@@ -147,7 +241,9 @@ final class HomeDotfolderTests: XCTestCase {
     private func analyze(
         table: [HomeDotfolderAnalyzer.Entry] = HomeDotfolderAnalyzer.table,
         running: [String] = [],
-        registered: Set<String> = []
+        registered: Set<String> = [],
+        commandDirectories: [URL]? = nil,
+        mounts: MountTable = MountTable(mounts: [])
     ) async -> [HomeDotfolder] {
         await HomeDotfolderAnalyzer(
             homeDirectory: home,
@@ -156,7 +252,8 @@ final class HomeDotfolderTests: XCTestCase {
                 runningExecutables: { running },
                 isRegistered: { registered.contains($0) }
             ),
-            toolLocations: .init(commandDirectories: [bin], javaDirectories: [java])
+            toolLocations: .init(commandDirectories: commandDirectories ?? [bin], javaDirectories: [java]),
+            mounts: { mounts }
         ).analyze(table: table)
     }
 

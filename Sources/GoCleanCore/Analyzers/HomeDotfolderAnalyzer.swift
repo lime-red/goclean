@@ -22,6 +22,48 @@ public struct HomeDotfolder: Identifiable, Hashable, Sendable {
 
     /// The item to put in the Collector: only for a folder whose app is gone.
     public var stageableItem: CleanupItem? { status == .appNotFound ? details : nil }
+
+    /// `items` without the hidden folders directly in the home folder. Those are listed as
+    /// dotfolders, where their status decides whether they can be collected.
+    public static func removingDotfolders(
+        from items: [CleanupItem],
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [CleanupItem] {
+        let homePath = home.standardizedFileURL.path
+        return items.filter { item in
+            !(item.isDirectory && item.url.lastPathComponent.hasPrefix(".")
+                && item.url.deletingLastPathComponent().standardizedFileURL.path == homePath)
+        }
+    }
+
+    /// The collected dotfolders that `current`, the latest results, no longer allows to be collected.
+    public static func noLongerStageable(among staged: [CleanupItem], current: [HomeDotfolder]) -> [CleanupItem] {
+        let allowed = Set(current.compactMap { $0.stageableItem?.id })
+        return staged.filter { isDotfolder($0) && !allowed.contains($0.id) }
+    }
+
+    /// The size of `items` together, counting what is inside a collected dotfolder only once.
+    public static func totalBytes(of items: [CleanupItem]) -> UInt64 {
+        let folders = Set(items.filter(isDotfolder).map(\.id))
+        return items.reduce(0) { folders.containsFolder(above: $1.id) ? $0 : $0 &+ $1.size }
+    }
+
+    private static func isDotfolder(_ item: CleanupItem) -> Bool {
+        item.bucket == .devAndAppCaches && item.tag == DevCacheCategory.homeDotfolders.rawValue
+    }
+}
+
+extension Set<String> {
+    /// Whether this set of paths has a folder that `path` is somewhere inside of.
+    public func containsFolder(above path: String) -> Bool {
+        guard !isEmpty else { return false }
+        var rest = path[...]
+        while let slash = rest.lastIndex(of: "/"), slash > rest.startIndex {
+            rest = rest[..<slash]
+            if contains(String(rest)) { return true }
+        }
+        return false
+    }
 }
 
 /// Lists the hidden folders in the home folder, and says which belong to an app or tool that is
@@ -42,7 +84,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
             let system = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map { URL(fileURLWithPath: $0) }
             let inHome = [
                 ".local/bin", "bin", "go/bin", ".cargo/bin", ".docker/bin", ".bun/bin", ".volta/bin", ".asdf/shims",
-                ".local/share/mise/shims", ".rbenv/shims", ".pyenv/shims", "Library/pnpm"
+                ".local/share/mise/shims", ".rbenv/shims", ".pyenv/shims", "Library/pnpm", "n/bin"
             ].map { home.appendingPathComponent($0) }
             // Homebrew's versioned packages (node@22, openjdk@21) and version managers' folders.
             let versioned: [(parent: URL, bin: String)] = [
@@ -51,7 +93,13 @@ public struct HomeDotfolderAnalyzer: Sendable {
                 (home.appendingPathComponent(".nvm/versions/node"), "bin"),
                 (home.appendingPathComponent(".sdkman/candidates"), "current/bin"),
                 (home.appendingPathComponent("Library/Application Support/fnm/node-versions"), "installation/bin"),
-                (home.appendingPathComponent(".local/share/fnm/node-versions"), "installation/bin")
+                (home.appendingPathComponent(".local/share/fnm/node-versions"), "installation/bin"),
+                // Where Ruby puts the programs of installed gems.
+                (home.appendingPathComponent(".gem/ruby"), "bin"),
+                (home.appendingPathComponent(".local/share/gem/ruby"), "bin"),
+                (home.appendingPathComponent(".rvm/gems"), "bin"),
+                (URL(fileURLWithPath: "/opt/homebrew/lib/ruby/gems"), "bin"),
+                (URL(fileURLWithPath: "/usr/local/lib/ruby/gems"), "bin")
             ]
             return ToolLocations(
                 commandDirectories: system + inHome + versioned.flatMap { entry in
@@ -68,16 +116,19 @@ public struct HomeDotfolderAnalyzer: Sendable {
     private let homeDirectory: URL
     private let softwareSources: InstalledSoftwareIndex.Sources
     private let toolLocations: ToolLocations
+    private let mounts: @Sendable () -> MountTable
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         softwareSources: InstalledSoftwareIndex.Sources? = nil,
-        toolLocations: ToolLocations? = nil
+        toolLocations: ToolLocations? = nil,
+        mounts: @escaping @Sendable () -> MountTable = { .current() }
     ) {
         let home = homeDirectory.standardizedFileURL
         self.homeDirectory = home
         self.softwareSources = softwareSources ?? .live(home: home)
         self.toolLocations = toolLocations ?? .live(home: home)
+        self.mounts = mounts
     }
 
     // MARK: - What is known about each folder
@@ -126,14 +177,17 @@ public struct HomeDotfolderAnalyzer: Sendable {
         Entry(folder: ".npm", owner: "npm",
               loss: "Downloaded packages and logs, which are recreated when needed.",
               commands: ["npm", "npx"]),
+        Entry(folder: ".pnpm-store", owner: "pnpm",
+              loss: "Downloaded packages, which are downloaded again when needed.",
+              commands: ["pnpm", "corepack"]),
         Entry(folder: ".nvm", owner: "nvm",
               loss: "Every Node.js version installed with nvm, and the global packages in them.",
-              commands: ["nvm"], ownPrograms: ["nvm.sh"]),
+              commands: ["nvm"], ownPrograms: ["nvm.sh", "versions/node"]),
         Entry(folder: ".pyenv", owner: "pyenv",
               loss: "Every Python version installed with pyenv, and the packages in them.",
               commands: ["pyenv"], ownPrograms: ["bin/pyenv", "libexec/pyenv"]),
         Entry(folder: ".cocoapods", owner: "CocoaPods",
-              loss: "Downloaded pod specs, which are recreated when needed.",
+              loss: "Downloaded pod specs, your CocoaPods configuration and any private spec repositories, including local changes.",
               commands: ["pod"]),
         Entry(folder: ".docker", owner: "Docker",
               loss: "Registry logins, contexts and command-line plugins. Images and volumes are kept elsewhere.",
@@ -161,7 +215,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
 
     func analyze(table: [Entry]) async -> [HomeDotfolder] {
         await Task.detached(priority: .userInitiated) {
-            let folders = Self.candidates(in: homeDirectory)
+            let folders = Self.candidates(in: homeDirectory, mounts: mounts())
             guard !folders.isEmpty else { return [] }
             let index = InstalledSoftwareIndex(sources: softwareSources)
             let entries = Dictionary(uniqueKeysWithValues: table.map { ($0.folder, $0) })
@@ -170,7 +224,8 @@ public struct HomeDotfolderAnalyzer: Sendable {
             for folder in folders {
                 if Task.isCancelled { break }
                 let size = ConcurrentScanEngine.calculatePhysicalSize(at: folder)
-                guard size.physical >= 4_096 else { continue }
+                // An empty folder is listed too, but not one whose contents can't be seen.
+                guard size.latestModDate != nil, FileManager.default.isReadableFile(atPath: folder.path) else { continue }
                 results.append(describe(folder, size: size, entry: entries[folder.lastPathComponent], index: index))
             }
             return results.sorted { $0.details.size > $1.details.size }
@@ -178,11 +233,17 @@ public struct HomeDotfolderAnalyzer: Sendable {
     }
 
     /// The hidden folders that may be listed at all.
-    private static func candidates(in home: URL) -> [URL] {
-        let protected = protectedNames.compactMap { realPath(home.appendingPathComponent($0)) }
-        return children(of: home, includingHidden: true).filter { url in
+    private static func candidates(in home: URL, mounts: MountTable) -> [URL] {
+        let protected = protectedNames.map { home.appendingPathComponent($0) }
+            .filter { mounts.mount(atPath: $0.path) == nil }
+            .compactMap(realPath)
+        // Only the names: reading more of a mounted folder would wait for its server.
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
+        return names.map { home.appendingPathComponent($0, isDirectory: true) }.filter { url in
             let name = url.lastPathComponent.lowercased()
             guard name.hasPrefix("."), !protectedNames.contains(name), !systemNames.contains(name) else { return false }
+            // Another disk or a network share isn't part of the folder, and can be huge or slow to read.
+            guard !mounts.hasMount(atOrBelow: url.path) else { return false }
             // A link was put there by hand, and what it points to isn't this folder's to offer.
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard values?.isDirectory == true, values?.isSymbolicLink == false else { return false }
@@ -254,11 +315,11 @@ public struct HomeDotfolderAnalyzer: Sendable {
 
     // MARK: - Files
 
-    fileprivate static func children(of folder: URL, includingHidden: Bool = false) -> [URL] {
+    fileprivate static func children(of folder: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: folder,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: includingHidden ? [] : [.skipsHiddenFiles]
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
         )) ?? []
     }
 
