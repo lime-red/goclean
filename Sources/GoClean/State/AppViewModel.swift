@@ -165,6 +165,8 @@ public final class AppViewModel {
     public var hasScannedOrphans: Bool = false
 
     public var devCacheItems: [CleanupItem] = []
+    /// Not counted as reclaimable: some are in use, and others hold caches already listed above.
+    public var homeDotfolders: [HomeDotfolder] = []
     public var isScanningDevCaches: Bool = false
     public var hasScannedDevCaches: Bool = false
 
@@ -641,8 +643,10 @@ public final class AppViewModel {
         guard !isScanningDevCaches else { return }
         isScanningDevCaches = true
         let analyzer = DevCacheAnalyzer()
+        async let dotfolders = HomeDotfolderAnalyzer().analyze()
         let results = await analyzer.analyze(existingTree: rootNode)
         devCacheItems = results
+        homeDotfolders = await dotfolders
         hasScannedDevCaches = true
         isScanningDevCaches = false
     }
@@ -907,6 +911,7 @@ public final class AppViewModel {
             )
         }
         devCacheItems.removeAll { deletedPaths.contains($0.id) }
+        homeDotfolders.removeAll { deletedPaths.contains($0.id) }
         dumpJunkItems.removeAll { deletedPaths.contains($0.id) }
         largeMediaItems.removeAll { deletedPaths.contains($0.id) }
         duplicateGroups = duplicateGroups.compactMap { group in

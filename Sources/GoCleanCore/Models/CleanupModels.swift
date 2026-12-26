@@ -39,6 +39,8 @@ public enum DevCacheCategory: String, CaseIterable, Codable, Sendable, Hashable 
     case packageManagers = "Package Caches"
     case appCaches = "App & Browser Caches"
     case rustGoJvmPython = "Build Artifacts"
+    /// Hidden folders in the home folder; see `HomeDotfolder`.
+    case homeDotfolders = "Home Dotfolders"
 }
 
 /// Sub-category for Dump & System Junk.
