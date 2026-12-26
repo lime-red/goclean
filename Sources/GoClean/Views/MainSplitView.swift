@@ -11,6 +11,12 @@ public struct MainSplitView: View {
         self.viewModel = viewModel
     }
 
+    /// Room for the Collector below the content.
+    private var collectorSpace: CGFloat {
+        guard !viewModel.stagedItems.isEmpty else { return 0 }
+        return viewModel.lastCopyWarning == nil ? 78 : 78 + CollectorDockView.warningSpace
+    }
+
     public var body: some View {
         NavigationSplitView {
             sidebarContent
@@ -29,7 +35,7 @@ public struct MainSplitView: View {
 
                     detailContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.bottom, viewModel.stagedItems.isEmpty ? 0 : 78)
+                        .padding(.bottom, collectorSpace)
 
                     if !viewModel.stagedItems.isEmpty {
                         CollectorDockView(viewModel: viewModel)

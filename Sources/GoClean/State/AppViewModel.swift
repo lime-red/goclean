@@ -730,7 +730,10 @@ public final class AppViewModel {
     }
 
     public func smartStageDuplicates(strategy: DuplicateSelectionStrategy) {
-        let selected = DuplicateFinder.selectDuplicates(in: duplicateGroups, strategy: strategy)
+        // Choose among the copies that aren't collected yet, so that one of those is always kept.
+        let collected = stagedPaths
+        let groups = duplicateGroups.compactMap { $0.removing(where: collected.covers) }
+        let selected = DuplicateFinder.selectDuplicates(in: groups, strategy: strategy)
         stageItems(selected)
     }
 
@@ -745,6 +748,13 @@ public final class AppViewModel {
     }
 
     // MARK: - Collector Staging Tray
+
+    public var stagedPaths: Set<String> { Set(stagedItems.map(\.id)) }
+
+    /// Set when emptying the Collector would leave no copy of a file that Duplicate Files knows.
+    public var lastCopyWarning: LastCopyWarning? {
+        LastCopyWarning(groups: duplicateGroups, collectedPaths: stagedPaths)
+    }
 
     public func isStaged(url: URL) -> Bool {
         let key = url.standardizedFileURL.path
@@ -909,9 +919,7 @@ public final class AppViewModel {
         pruneZoomHistory()
 
         // Prune bucket results, and what was inside a deleted folder with it
-        func wasDeleted(_ path: String) -> Bool {
-            deletedPaths.contains(path) || deletedPaths.containsFolder(above: path)
-        }
+        let wasDeleted = deletedPaths.covers
         orphanGroups = orphanGroups.compactMap { group in
             let remaining = group.items.filter { !wasDeleted($0.id) }
             guard !remaining.isEmpty else { return nil }

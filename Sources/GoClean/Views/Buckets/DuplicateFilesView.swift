@@ -158,13 +158,14 @@ public struct DuplicateFilesView: View {
 
                 Divider()
 
-                let stagedInGroup = group.files.filter { viewModel.isStaged(url: $0.url) }.count
+                let collected = viewModel.stagedPaths
+                let collectedInGroup = group.files.filter { collected.covers($0.id) }.count
                 let classifier = FileSafetyClassifier()
 
                 VStack(spacing: 6) {
                     ForEach(Array(group.files.enumerated()), id: \.element.id) { idx, entry in
                         let isStaged = viewModel.isStaged(url: entry.url)
-                        let wouldDeleteLastCopy = !isStaged && (stagedInGroup + 1 >= group.files.count)
+                        let isLastCopy = !collected.covers(entry.id) && collectedInGroup + 1 == group.files.count
                         let isSystem = classifier.isSystemOrProtectedPath(entry.url)
 
                         HStack(spacing: 10) {
@@ -219,20 +220,17 @@ public struct DuplicateFilesView: View {
                             .foregroundStyle(.secondary)
 
                             Button {
-                                if wouldDeleteLastCopy {
-                                    viewModel.alertMessage = "At least one copy in a duplicate group must remain unstaged to prevent accidental data loss."
-                                } else {
-                                    viewModel.toggleStage(item: entry.asCleanupItem())
-                                }
+                                // Someone may want no copy at all, so the last one can go too: the Collector warns.
+                                viewModel.toggleStage(item: entry.asCleanupItem())
                             } label: {
                                 Image(systemName: isStaged ? "checkmark.circle.fill" : "plus.circle")
                                     .foregroundStyle(
                                         isStaged ? GoCleanTheme.accentEmerald :
-                                            (wouldDeleteLastCopy ? Color.secondary.opacity(0.4) : GoCleanTheme.accentSky)
+                                            (isLastCopy ? GoCleanTheme.accentDanger : GoCleanTheme.accentSky)
                                     )
                             }
                             .buttonStyle(.plain)
-                            .help(wouldDeleteLastCopy ? "Keep at least one copy" : (isStaged ? "Unstage copy" : "Stage duplicate copy"))
+                            .help(isLastCopy ? "Stage the last copy: none will be left" : (isStaged ? "Unstage copy" : "Stage duplicate copy"))
                         }
                     }
                 }

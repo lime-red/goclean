@@ -1,0 +1,77 @@
+@testable import GoClean
+import GoCleanCore
+import XCTest
+
+/// Collecting every copy of a duplicate file warns, and can still be done.
+@MainActor
+final class LastCopyTests: XCTestCase {
+    private var folder: URL!
+
+    override func setUp() async throws {
+        folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GoCleanLastCopyTests-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    override func tearDown() async throws {
+        if let folder { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    /// A view model that has found the same file in each of `folders`, the first being the oldest.
+    private func viewModel(copiesIn folders: [String]) throws -> AppViewModel {
+        let files = try folders.enumerated().map { index, name in
+            let parent = folder.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            let file = parent.appendingPathComponent("a.mov")
+            try Data("same".utf8).write(to: file)
+            let date = Date(timeIntervalSince1970: Double(index) * 1000)
+            return DuplicateFileEntry(url: file, size: 4, modificationDate: date, creationDate: date)
+        }
+        let viewModel = AppViewModel()
+        viewModel.duplicateGroups = [DuplicateGroup(sha256: "same", fileSize: 4, files: files)]
+        return viewModel
+    }
+
+    private func folderItem(_ name: String) -> CleanupItem {
+        CleanupItem(url: folder.appendingPathComponent(name), size: 4, bucket: .diskMap, confidence: .review,
+                    rationale: "", isDirectory: true)
+    }
+
+    func testTheLastCopyCanBeCollectedAndDeleted() async throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        let files = viewModel.duplicateGroups[0].files
+        viewModel.toggleStage(item: files[0].asCleanupItem())
+        XCTAssertNil(viewModel.lastCopyWarning)
+        viewModel.toggleStage(item: files[1].asCleanupItem())
+        XCTAssertEqual(viewModel.lastCopyWarning?.fileNames, ["a.mov"])
+
+        await viewModel.executeCollector(mode: .permanentErase)
+        for file in files { XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path)) }
+        XCTAssertTrue(viewModel.stagedItems.isEmpty)
+        XCTAssertNil(viewModel.lastCopyWarning)
+    }
+
+    func testTakingACopyBackOutClearsTheWarning() throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        viewModel.stageItems([folderItem("One"), viewModel.duplicateGroups[0].files[1].asCleanupItem()])
+        XCTAssertNotNil(viewModel.lastCopyWarning)
+        viewModel.unstage(id: folderItem("One").id)
+        XCTAssertNil(viewModel.lastCopyWarning)
+    }
+
+    func testSmartSelectKeepsACopyThatIsNotCollectedYet() throws {
+        // It would keep the oldest copy, but the folder with that one is already collected.
+        let viewModel = try viewModel(copiesIn: ["One", "Two", "Three"])
+        viewModel.stageItems([folderItem("One")])
+        viewModel.smartStageDuplicates(strategy: .keepOldest)
+        XCTAssertNil(viewModel.lastCopyWarning)
+        XCTAssertEqual(viewModel.stagedPaths, [folderItem("One").id, viewModel.duplicateGroups[0].files[2].id])
+    }
+
+    func testSmartSelectTwiceKeepsACopy() throws {
+        let viewModel = try viewModel(copiesIn: ["One", "Two"])
+        viewModel.smartStageDuplicates(strategy: .keepOldest)
+        viewModel.smartStageDuplicates(strategy: .keepNewest)
+        XCTAssertNil(viewModel.lastCopyWarning)
+        XCTAssertEqual(viewModel.stagedItems.count, 1)
+    }
+}

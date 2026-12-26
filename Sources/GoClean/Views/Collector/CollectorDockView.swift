@@ -6,16 +6,27 @@ import SwiftUI
 public struct CollectorDockView: View {
     @Bindable public var viewModel: AppViewModel
     @State private var showPermanentEraseConfirm = false
+    @State private var showLastCopyTrashConfirm = false
+
+    private static let warningHeight: CGFloat = 50
+    private static let spacing: CGFloat = 10
+    /// What the last-copy warning adds to the dock's height.
+    static let warningSpace = warningHeight + spacing
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
     }
 
     public var body: some View {
-        VStack(spacing: 10) {
+        let warning = viewModel.lastCopyWarning
+        VStack(spacing: Self.spacing) {
             if viewModel.isCollectorExpanded {
                 expandedQueuePanel
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let warning {
+                lastCopyBanner(warning)
             }
 
             dockBar
@@ -26,7 +37,7 @@ public struct CollectorDockView: View {
         .onDisappear { viewModel.setPointerOverCollector(false) }
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: viewModel.isCollectorExpanded)
         .confirmationDialog(
-            "Permanently Erase \(viewModel.stagedItems.count) Items?",
+            warning?.title ?? "Permanently Erase \(viewModel.stagedItems.count) Items?",
             isPresented: $showPermanentEraseConfirm,
             titleVisibility: .visible
         ) {
@@ -38,8 +49,31 @@ public struct CollectorDockView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Permanent Erase skips the macOS Trash and cannot be undone. Move to Trash is recommended if you want the option to recover files.")
+            Text(warning?.confirmation(for: .permanentErase)
+                 ?? "Permanent Erase skips the macOS Trash and cannot be undone. Move to Trash is recommended if you want the option to recover files.")
         }
+    }
+
+    private func lastCopyBanner(_ warning: LastCopyWarning) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 18, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(warning.title)
+                    .font(.subheadline.weight(.bold))
+                    .truncationMode(.middle)
+                Text(warning.detail)
+                    .font(.caption)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .frame(height: Self.warningHeight)
+        .background(Color(red: 0.78, green: 0.12, blue: 0.18), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .help(warning.fileNames.prefix(40).joined(separator: "\n"))
+        .accessibilityElement(children: .combine)
     }
 
     private var dockBar: some View {
@@ -107,7 +141,11 @@ public struct CollectorDockView: View {
                 .help("Permanently delete without moving to Trash")
 
                 Button {
-                    Task { await viewModel.executeCollector(mode: .moveToTrash) }
+                    if viewModel.lastCopyWarning != nil {
+                        showLastCopyTrashConfirm = true
+                    } else {
+                        Task { await viewModel.executeCollector(mode: .moveToTrash) }
+                    }
                 } label: {
                     if viewModel.isExecutingCleanup {
                         HStack(spacing: 6) {
@@ -123,6 +161,19 @@ public struct CollectorDockView: View {
                 .tint(GoCleanTheme.accentCoral)
                 .controlSize(.large)
                 .disabled(viewModel.isExecutingCleanup)
+                .confirmationDialog(
+                    viewModel.lastCopyWarning?.title ?? "Move \(viewModel.stagedItems.count) Items to the Trash?",
+                    isPresented: $showLastCopyTrashConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Move to Trash", role: .destructive) {
+                        Task { await viewModel.executeCollector(mode: .moveToTrash) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(viewModel.lastCopyWarning?.confirmation(for: .moveToTrash)
+                         ?? "You can put them back until you empty the Trash.")
+                }
             }
         }
     }

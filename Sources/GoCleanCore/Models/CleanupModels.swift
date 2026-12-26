@@ -235,6 +235,47 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Says which files would have no copy left once everything in the Collector is deleted.
+/// Collecting every copy can be deliberate, so this warns and never stops anyone.
+public struct LastCopyWarning: Equatable, Sendable {
+    /// One name for each group of duplicates that is collected as a whole.
+    public let fileNames: [String]
+
+    /// Nil when every group in `groups` keeps a copy outside `collectedPaths`.
+    public init?(groups: [DuplicateGroup], collectedPaths: Set<String>) {
+        guard !collectedPaths.isEmpty else { return nil }
+        fileNames = groups
+            .filter { group in !group.files.isEmpty && group.files.allSatisfy { collectedPaths.covers($0.id) } }
+            .map { $0.files[0].fileName }
+        if fileNames.isEmpty { return nil }
+    }
+
+    public var title: String {
+        fileNames.count == 1
+            ? "No copy will be left of “\(fileNames[0])”"
+            : "No copy will be left of \(fileNames.count) files"
+    }
+
+    /// The first few names, for when the title only has their number.
+    private var names: String {
+        let shown = fileNames.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
+        return fileNames.count > 3 ? "\(shown) and \(fileNames.count - 3) more" : shown
+    }
+
+    public var detail: String {
+        let reason = "Every copy found by Duplicate Files is in the Collector."
+        return fileNames.count == 1 ? reason : "\(names). \(reason)"
+    }
+
+    /// What a confirmation says before deleting in `mode`.
+    public func confirmation(for mode: DeletionMode) -> String {
+        switch mode {
+        case .moveToTrash: "\(detail) You can put them back until you empty the Trash."
+        case .permanentErase: "\(detail) Permanent Erase skips the Trash and can't be undone."
+        }
+    }
+}
+
 /// Strategy for smartly selecting duplicates while preserving at least one copy.
 public enum DuplicateSelectionStrategy: String, CaseIterable, Sendable {
     case keepOldest = "Keep Oldest"
