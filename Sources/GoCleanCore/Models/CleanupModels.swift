@@ -275,18 +275,22 @@ public struct KnownCopies: Sendable {
         }.map(\.id))
     }
 
-    /// One copy of each file that has no copy left outside `collectedPaths`.
+    /// One copy of each file that has no copy left outside `collectedPaths`, and one that is still
+    /// there if any is. Files whose copies are all gone stay listed: their drive may be ejected.
     func filesWithoutACopy(outside collectedPaths: Set<String>) -> [DuplicateFileEntry] {
-        var collected: [String: DuplicateFileEntry] = [:]
+        var collected: [String: Copy] = [:]
         var kept: Set<String> = []
         for (path, copy) in copies {
             if !collectedPaths.covers(path) {
                 if !copy.isGone { kept.insert(copy.sha256) }
-            } else if collected[copy.sha256].map({ path < $0.id }) ?? true {
-                collected[copy.sha256] = copy.file
+            } else if let other = collected[copy.sha256],
+                      (other.isGone ? 1 : 0, other.file.id) < (copy.isGone ? 1 : 0, path) {
+                continue
+            } else {
+                collected[copy.sha256] = copy
             }
         }
-        return collected.filter { !kept.contains($0.key) }.values
+        return collected.filter { !kept.contains($0.key) }.values.map(\.file)
             .sorted { ($0.fileName, $0.id) < ($1.fileName, $1.id) }
     }
 }

@@ -33,6 +33,20 @@ final class LastCopyWarningTests: XCTestCase {
         XCTAssertEqual(LastCopyWarning(copies: copies, collectedPaths: ["/a", "/b", "/c"])?.files.map(\.id), ["/a/1.mov"])
     }
 
+    func testNamesACopyThatIsStillThere() {
+        var copies = KnownCopies()
+        copies.add([group(["/a/old.mov", "/b/final.mov", "/c/other.mov"])])
+        func names(_ gone: Set<String>) -> [String]? {
+            copies.setGone(gone)
+            return LastCopyWarning(copies: copies, collectedPaths: ["/a", "/b", "/c"])?.files.map(\.fileName)
+        }
+        XCTAssertEqual(names([]), ["old.mov"])
+        XCTAssertEqual(names(["/a/old.mov"]), ["final.mov"])
+        XCTAssertEqual(names(["/a/old.mov", "/b/final.mov"]), ["other.mov"])
+        // All missing, as when their drive is ejected: the warning has to be there when it is back.
+        XCTAssertEqual(names(["/a/old.mov", "/b/final.mov", "/c/other.mov"]), ["old.mov"])
+    }
+
     func testFindsMissingAndChangedCopies() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("GoCleanCopies-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
