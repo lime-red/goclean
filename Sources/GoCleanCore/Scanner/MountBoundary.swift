@@ -325,6 +325,16 @@ public struct MountTable: Sendable {
         byPath.keys.contains { $0 == path || $0.hasPrefix(path + "/") }
     }
 
+    /// Whether `url` is on a network or FUSE mount. The home folder may be on one itself.
+    func isOnRemoteMount(_ url: URL, home: URL) -> Bool {
+        var path = url.path
+        while path != home.path, path != "/", !path.isEmpty {
+            if let mount = byPath[path] { return MountBoundary.kind(of: mount) != .localVolume }
+            path = (path as NSString).deletingLastPathComponent
+        }
+        return false
+    }
+
     public var isEmpty: Bool { byPath.isEmpty }
 }
 

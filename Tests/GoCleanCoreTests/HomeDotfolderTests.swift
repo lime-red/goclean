@@ -185,6 +185,35 @@ final class HomeDotfolderTests: XCTestCase {
         }
     }
 
+    func testSoftwareIndexDoesNotReadShares() async throws {
+        let mounts = MountTable(mounts: [".local/bin", "Applications", "Library/LaunchAgents"].map {
+            MountInfo(mountPath: home.path + "/" + $0, fsType: "smbfs", isLocal: false)
+        })
+        let live = InstalledSoftwareIndex.Sources.live(home: home)
+        let (sources, skippedAny) = HomeDotfolderAnalyzer.localSources(live, home: home, mounts: mounts)
+        XCTAssertTrue(skippedAny)
+        let read = sources.applicationDirectories + sources.launchAgentDirectories + sources.toolDirectories + sources.systemDirectories
+        XCTAssertEqual(read.map(\.path).filter { $0.hasPrefix(home.path) }, [])
+        XCTAssertEqual(sources.applicationDirectories.first?.path, "/Applications")
+
+        // Nothing is on a share: every place with apps is read, and the tools are left to the other check.
+        let all = HomeDotfolderAnalyzer.localSources(live, home: home, mounts: MountTable(mounts: []))
+        XCTAssertFalse(all.skippedAny)
+        XCTAssertEqual(all.sources.applicationDirectories, live.applicationDirectories)
+        XCTAssertEqual(all.sources.launchAgentDirectories, live.launchAgentDirectories)
+        XCTAssertEqual(all.sources.toolDirectories, [])
+    }
+
+    func testAppOnAShareLeavesTheStatusOpen() async throws {
+        try app("Visual Studio Code", id: "com.microsoft.VSCode")
+        try folder(".vscode")
+        let share = MountInfo(mountPath: apps.path, fsType: "smbfs", isLocal: false)
+        let onShare = await analyze(mounts: MountTable(mounts: [share]))
+        XCTAssertEqual(statuses(onShare), [".vscode": .unknown])
+        let local = await analyze()
+        XCTAssertEqual(statuses(local), [".vscode": .inUse])
+    }
+
     // MARK: - Together with the other rows
 
     func testDuplicatesInsideADeletedFolderAreGoneToo() {

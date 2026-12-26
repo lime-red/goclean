@@ -115,7 +115,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
 
             var isIncomplete = false
             func canRead(_ url: URL) -> Bool {
-                guard isOnRemoteMount(url, home: home, mounts: mounts) else { return true }
+                guard mounts.isOnRemoteMount(url, home: home) else { return true }
                 isIncomplete = true
                 return false
             }
@@ -131,16 +131,6 @@ public struct HomeDotfolderAnalyzer: Sendable {
                 javaDirectories: java.filter(canRead),
                 isIncomplete: isIncomplete
             )
-        }
-
-        /// Whether `url` is on a network or FUSE mount. The home folder may be on one itself.
-        private static func isOnRemoteMount(_ url: URL, home: URL, mounts: MountTable) -> Bool {
-            var path = url.path
-            while path != home.path, path != "/", !path.isEmpty {
-                if let mount = mounts.mount(atPath: path) { return MountBoundary.kind(of: mount) != .localVolume }
-                path = (path as NSString).deletingLastPathComponent
-            }
-            return false
         }
     }
 
@@ -250,8 +240,10 @@ public struct HomeDotfolderAnalyzer: Sendable {
             let mounts = mounts()
             let folders = Self.candidates(in: homeDirectory, mounts: mounts)
             guard !folders.isEmpty else { return [] }
-            let tools = toolLocations ?? .live(home: homeDirectory, mounts: mounts)
-            let index = InstalledSoftwareIndex(sources: softwareSources)
+            var tools = toolLocations ?? .live(home: homeDirectory, mounts: mounts)
+            let (sources, skippedAny) = Self.localSources(softwareSources, home: homeDirectory, mounts: mounts)
+            if skippedAny { tools.isIncomplete = true }
+            let index = InstalledSoftwareIndex(sources: sources)
             let entries = Dictionary(uniqueKeysWithValues: table.map { ($0.folder, $0) })
 
             var results: [HomeDotfolder] = []
@@ -264,6 +256,24 @@ public struct HomeDotfolderAnalyzer: Sendable {
             }
             return results.sorted { $0.details.size > $1.details.size }
         }.value
+    }
+
+    /// The part of `sources` that is needed here and isn't on a network share or FUSE mount, and
+    /// whether something needed was left out.
+    static func localSources(
+        _ sources: InstalledSoftwareIndex.Sources,
+        home: URL,
+        mounts: MountTable
+    ) -> (sources: InstalledSoftwareIndex.Sources, skippedAny: Bool) {
+        var local = sources
+        // Only used to match names, which this analyzer doesn't do: it looks for exact commands.
+        local.toolDirectories = []
+        local.systemDirectories = []
+        local.applicationDirectories.removeAll { mounts.isOnRemoteMount($0, home: home) }
+        local.launchAgentDirectories.removeAll { mounts.isOnRemoteMount($0, home: home) }
+        let skippedAny = local.applicationDirectories.count < sources.applicationDirectories.count
+            || local.launchAgentDirectories.count < sources.launchAgentDirectories.count
+        return (local, skippedAny)
     }
 
     /// The hidden folders that may be listed at all.
