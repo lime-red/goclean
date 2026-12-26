@@ -6,7 +6,8 @@ public struct HomeDotfolder: Identifiable, Hashable, Sendable {
     public enum Status: String, Sendable, Hashable {
         case appNotFound = "App not found"
         case inUse = "In use"
-        /// GoClean doesn't know what makes this folder, so it's listed for information only.
+        /// GoClean doesn't know what makes this folder, or couldn't look everywhere for its app, so
+        /// it's listed for information only.
         case unknown = "Unknown"
     }
 
@@ -73,49 +74,80 @@ public struct HomeDotfolderAnalyzer: Sendable {
     public struct ToolLocations: Sendable {
         public var commandDirectories: [URL]
         public var javaDirectories: [URL]
+        /// Whether some places weren't looked at, so that a tool that wasn't found may still be there.
+        public var isIncomplete: Bool
 
-        public init(commandDirectories: [URL], javaDirectories: [URL] = []) {
+        public init(commandDirectories: [URL], javaDirectories: [URL] = [], isIncomplete: Bool = false) {
             self.commandDirectories = commandDirectories
             self.javaDirectories = javaDirectories
+            self.isIncomplete = isIncomplete
         }
 
         /// The usual places. An app isn't given the shell's PATH, so they are spelled out.
-        public static func live(home: URL) -> ToolLocations {
-            let system = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map { URL(fileURLWithPath: $0) }
+        /// Places on a network share or FUSE mount are left out: reading them could wait for a server.
+        public static func live(home: URL, mounts: MountTable = .current()) -> ToolLocations {
+            // Says that it's a folder, because URL would look at the disk to find out.
+            func inHomeFolder(_ path: String) -> URL { home.appendingPathComponent(path, isDirectory: true) }
+            let system = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             let inHome = [
                 ".local/bin", "bin", "go/bin", ".cargo/bin", ".docker/bin", ".bun/bin", ".volta/bin", ".asdf/shims",
                 ".local/share/mise/shims", ".rbenv/shims", ".pyenv/shims", "Library/pnpm", "n/bin"
-            ].map { home.appendingPathComponent($0) }
+            ].map(inHomeFolder)
             // Homebrew's versioned packages (node@22, openjdk@21) and version managers' folders.
             let versioned: [(parent: URL, bin: String)] = [
-                (URL(fileURLWithPath: "/opt/homebrew/opt"), "bin"),
-                (URL(fileURLWithPath: "/usr/local/opt"), "bin"),
-                (home.appendingPathComponent(".nvm/versions/node"), "bin"),
-                (home.appendingPathComponent(".sdkman/candidates"), "current/bin"),
-                (home.appendingPathComponent("Library/Application Support/fnm/node-versions"), "installation/bin"),
-                (home.appendingPathComponent(".local/share/fnm/node-versions"), "installation/bin"),
+                (URL(fileURLWithPath: "/opt/homebrew/opt", isDirectory: true), "bin"),
+                (URL(fileURLWithPath: "/usr/local/opt", isDirectory: true), "bin"),
+                (inHomeFolder(".nvm/versions/node"), "bin"),
+                (inHomeFolder(".sdkman/candidates"), "current/bin"),
+                (inHomeFolder("Library/Application Support/fnm/node-versions"), "installation/bin"),
+                (inHomeFolder(".local/share/fnm/node-versions"), "installation/bin"),
                 // Where Ruby puts the programs of installed gems.
-                (home.appendingPathComponent(".gem/ruby"), "bin"),
-                (home.appendingPathComponent(".local/share/gem/ruby"), "bin"),
-                (home.appendingPathComponent(".rvm/gems"), "bin"),
-                (URL(fileURLWithPath: "/opt/homebrew/lib/ruby/gems"), "bin"),
-                (URL(fileURLWithPath: "/usr/local/lib/ruby/gems"), "bin")
+                (inHomeFolder(".gem/ruby"), "bin"),
+                (inHomeFolder(".local/share/gem/ruby"), "bin"),
+                (inHomeFolder(".rvm/gems"), "bin"),
+                (URL(fileURLWithPath: "/opt/homebrew/lib/ruby/gems", isDirectory: true), "bin"),
+                (URL(fileURLWithPath: "/usr/local/lib/ruby/gems", isDirectory: true), "bin")
             ]
+            let java = [
+                URL(fileURLWithPath: "/Library/Java/JavaVirtualMachines", isDirectory: true),
+                inHomeFolder("Library/Java/JavaVirtualMachines")
+            ]
+
+            var isIncomplete = false
+            func canRead(_ url: URL) -> Bool {
+                guard isOnRemoteMount(url, home: home, mounts: mounts) else { return true }
+                isIncomplete = true
+                return false
+            }
+            var commands = (system + inHome).filter(canRead)
+            for entry in versioned where canRead(entry.parent) {
+                commands += HomeDotfolderAnalyzer.children(of: entry.parent)
+                    .map { entry.parent.appendingPathComponent($0.lastPathComponent, isDirectory: true)
+                        .appendingPathComponent(entry.bin, isDirectory: true) }
+                    .filter(canRead)
+            }
             return ToolLocations(
-                commandDirectories: system + inHome + versioned.flatMap { entry in
-                    HomeDotfolderAnalyzer.children(of: entry.parent).map { $0.appendingPathComponent(entry.bin) }
-                },
-                javaDirectories: [
-                    URL(fileURLWithPath: "/Library/Java/JavaVirtualMachines"),
-                    home.appendingPathComponent("Library/Java/JavaVirtualMachines")
-                ]
+                commandDirectories: commands,
+                javaDirectories: java.filter(canRead),
+                isIncomplete: isIncomplete
             )
+        }
+
+        /// Whether `url` is on a network or FUSE mount. The home folder may be on one itself.
+        private static func isOnRemoteMount(_ url: URL, home: URL, mounts: MountTable) -> Bool {
+            var path = url.path
+            while path != home.path, path != "/", !path.isEmpty {
+                if let mount = mounts.mount(atPath: path) { return MountBoundary.kind(of: mount) != .localVolume }
+                path = (path as NSString).deletingLastPathComponent
+            }
+            return false
         }
     }
 
     private let homeDirectory: URL
     private let softwareSources: InstalledSoftwareIndex.Sources
-    private let toolLocations: ToolLocations
+    /// Nil for the usual places, which are looked up during the analysis.
+    private let toolLocations: ToolLocations?
     private let mounts: @Sendable () -> MountTable
 
     public init(
@@ -127,7 +159,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
         let home = homeDirectory.standardizedFileURL
         self.homeDirectory = home
         self.softwareSources = softwareSources ?? .live(home: home)
-        self.toolLocations = toolLocations ?? .live(home: home)
+        self.toolLocations = toolLocations
         self.mounts = mounts
     }
 
@@ -215,8 +247,10 @@ public struct HomeDotfolderAnalyzer: Sendable {
 
     func analyze(table: [Entry]) async -> [HomeDotfolder] {
         await Task.detached(priority: .userInitiated) {
-            let folders = Self.candidates(in: homeDirectory, mounts: mounts())
+            let mounts = mounts()
+            let folders = Self.candidates(in: homeDirectory, mounts: mounts)
             guard !folders.isEmpty else { return [] }
+            let tools = toolLocations ?? .live(home: homeDirectory, mounts: mounts)
             let index = InstalledSoftwareIndex(sources: softwareSources)
             let entries = Dictionary(uniqueKeysWithValues: table.map { ($0.folder, $0) })
 
@@ -226,7 +260,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
                 let size = ConcurrentScanEngine.calculatePhysicalSize(at: folder)
                 // An empty folder is listed too, but not one whose contents can't be seen.
                 guard size.latestModDate != nil, FileManager.default.isReadableFile(atPath: folder.path) else { continue }
-                results.append(describe(folder, size: size, entry: entries[folder.lastPathComponent], index: index))
+                results.append(describe(folder, size: size, entry: entries[folder.lastPathComponent], index: index, tools: tools))
             }
             return results.sorted { $0.details.size > $1.details.size }
         }.value
@@ -234,7 +268,7 @@ public struct HomeDotfolderAnalyzer: Sendable {
 
     /// The hidden folders that may be listed at all.
     private static func candidates(in home: URL, mounts: MountTable) -> [URL] {
-        let protected = protectedNames.map { home.appendingPathComponent($0) }
+        let protected = protectedNames.map { home.appendingPathComponent($0, isDirectory: true) }
             .filter { mounts.mount(atPath: $0.path) == nil }
             .compactMap(realPath)
         // Only the names: reading more of a mounted folder would wait for its server.
@@ -257,14 +291,21 @@ public struct HomeDotfolderAnalyzer: Sendable {
         _ folder: URL,
         size: (physical: UInt64, logical: UInt64, fileCount: Int, latestModDate: Date?),
         entry: Entry?,
-        index: InstalledSoftwareIndex
+        index: InstalledSoftwareIndex,
+        tools: ToolLocations
     ) -> HomeDotfolder {
-        let evidence = entry.flatMap { sign(of: $0, in: folder, index: index) }
+        let evidence = entry.flatMap { sign(of: $0, in: folder, index: index, tools: tools) }
         let status: HomeDotfolder.Status
         let reason: String
-        if let entry {
-            status = evidence == nil ? .appNotFound : .inUse
-            reason = evidence ?? "\(entry.owner) wasn't found on this Mac."
+        if let evidence {
+            status = .inUse
+            reason = evidence
+        } else if let entry, tools.isIncomplete {
+            status = .unknown
+            reason = "\(entry.owner) wasn't found, but it may be on a network share that GoClean didn't look at."
+        } else if let entry {
+            status = .appNotFound
+            reason = "\(entry.owner) wasn't found on this Mac."
         } else {
             status = .unknown
             reason = "GoClean doesn't know what uses this folder."
@@ -288,13 +329,13 @@ public struct HomeDotfolderAnalyzer: Sendable {
     }
 
     /// What shows that the folder's owner is still installed, or nil.
-    private func sign(of entry: Entry, in folder: URL, index: InstalledSoftwareIndex) -> String? {
+    private func sign(of entry: Entry, in folder: URL, index: InstalledSoftwareIndex, tools: ToolLocations) -> String? {
         if entry.bundleIDs.contains(where: index.isInstalled(bundleID:)) {
             return "An app that uses it is installed."
         }
         for command in entry.commands {
             if index.isRunning(program: command) { return "'\(command)' is running." }
-            for directory in toolLocations.commandDirectories {
+            for directory in tools.commandDirectories {
                 let path = directory.appendingPathComponent(command).path
                 // Follows links, so one left behind by a deleted app doesn't count.
                 if FileManager.default.fileExists(atPath: path) { return "'\(command)' is installed at \(path)." }
@@ -304,8 +345,8 @@ public struct HomeDotfolderAnalyzer: Sendable {
             return "It holds programs you can run, in \(entry.folder)/\(program)."
         }
         if entry.usedByAnyJava {
-            let hasJava = toolLocations.javaDirectories.contains(where: Self.hasContent)
-                || toolLocations.commandDirectories.contains {
+            let hasJava = tools.javaDirectories.contains(where: Self.hasContent)
+                || tools.commandDirectories.contains {
                     FileManager.default.fileExists(atPath: $0.appendingPathComponent("java").path)
                 }
             if hasJava { return "Java is installed, and a project can bring its own \(entry.owner)." }

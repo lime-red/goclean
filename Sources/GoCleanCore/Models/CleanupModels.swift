@@ -221,6 +221,12 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
         return fileSize * UInt64(files.count - 1)
     }
 
+    /// The group without the copies whose path `isDeleted` accepts, or nil if fewer than two are left.
+    public func removing(where isDeleted: (String) -> Bool) -> DuplicateGroup? {
+        let remaining = files.filter { !isDeleted($0.id) }
+        return remaining.count < 2 ? nil : DuplicateGroup(sha256: sha256, fileSize: fileSize, files: remaining)
+    }
+
     public init(sha256: String, fileSize: UInt64, files: [DuplicateFileEntry]) {
         self.id = sha256
         self.sha256 = sha256

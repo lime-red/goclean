@@ -908,9 +908,12 @@ public final class AppViewModel {
         }
         pruneZoomHistory()
 
-        // Prune bucket results
+        // Prune bucket results, and what was inside a deleted folder with it
+        func wasDeleted(_ path: String) -> Bool {
+            deletedPaths.contains(path) || deletedPaths.containsFolder(above: path)
+        }
         orphanGroups = orphanGroups.compactMap { group in
-            let remaining = group.items.filter { !deletedPaths.contains($0.id) }
+            let remaining = group.items.filter { !wasDeleted($0.id) }
             guard !remaining.isEmpty else { return nil }
             return OrphanAppGroup(
                 id: group.id,
@@ -921,18 +924,12 @@ public final class AppViewModel {
                 items: remaining
             )
         }
-        func wasDeleted(_ path: String) -> Bool {
-            deletedPaths.contains(path) || deletedPaths.containsFolder(above: path)
-        }
         devCacheItems.removeAll { wasDeleted($0.id) }
         homeDotfolders.removeAll { wasDeleted($0.id) }
         dumpJunkItems.removeAll { wasDeleted($0.id) }
         largeMediaItems.removeAll { wasDeleted($0.id) }
-        duplicateGroups = duplicateGroups.compactMap { group in
-            let remaining = group.files.filter { !deletedPaths.contains($0.id) }
-            guard remaining.count >= 2 else { return nil }
-            return DuplicateGroup(sha256: group.sha256, fileSize: group.fileSize, files: remaining)
-        }
+        // Smart Select must never keep a copy that is gone and collect the last one that isn't.
+        duplicateGroups = duplicateGroups.compactMap { $0.removing(where: wasDeleted) }
     }
 
     public func openFullDiskAccessSettings() {

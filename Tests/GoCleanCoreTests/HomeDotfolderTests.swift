@@ -153,7 +153,52 @@ final class HomeDotfolderTests: XCTestCase {
         XCTAssertEqual(statuses(found), [".gradle-other": .unknown, ".cursor": .appNotFound])
     }
 
+    func testToolsOnANetworkShareAreNotReadAndLeaveTheStatusOpen() async throws {
+        try file(home.appendingPathComponent(".gem/ruby/3.3.0/bin/pod"))
+        try file(home.appendingPathComponent("bin/npm"))
+        for name in [".cocoapods", ".npm", ".cursor"] { try folder(name) }
+        func share(_ path: String, local: Bool = false) -> MountInfo {
+            MountInfo(mountPath: home.path + path, fsType: local ? "apfs" : "smbfs", isLocal: local)
+        }
+        func live(_ mounts: [MountInfo]) -> HomeDotfolderAnalyzer.ToolLocations {
+            var found = HomeDotfolderAnalyzer.ToolLocations.live(home: home, mounts: MountTable(mounts: mounts))
+            found.commandDirectories.removeAll { !$0.path.contains(base.lastPathComponent) }
+            found.javaDirectories = []
+            return found
+        }
+
+        let onShare = live([share("/.gem")])
+        XCTAssertTrue(onShare.isIncomplete)
+        XCTAssertFalse(onShare.commandDirectories.contains { $0.path.contains("/.gem/") })
+        let open = statuses(await analyze(tools: onShare))
+        XCTAssertEqual(open[".cocoapods"], .unknown)
+        XCTAssertEqual(open[".cursor"], .unknown)
+        XCTAssertEqual(open[".npm"], .inUse)
+
+        // Another local disk is read, and so is a home folder that is on a share itself.
+        for mounts in [[share("/.gem", local: true)], [share("")], []] {
+            let tools = live(mounts)
+            XCTAssertFalse(tools.isIncomplete)
+            let all = statuses(await analyze(tools: tools))
+            XCTAssertEqual(all[".cocoapods"], .inUse)
+            XCTAssertEqual(all[".cursor"], .appNotFound)
+        }
+    }
+
     // MARK: - Together with the other rows
+
+    func testDuplicatesInsideADeletedFolderAreGoneToo() {
+        func group(_ paths: [String]) -> DuplicateGroup {
+            DuplicateGroup(sha256: "x", fileSize: 1, files: paths.map {
+                DuplicateFileEntry(url: URL(fileURLWithPath: $0), size: 1, modificationDate: nil, creationDate: nil)
+            })
+        }
+        let deleted: Set<String> = ["/Users/me/.vscode"]
+        let gone = { deleted.contains($0) || deleted.containsFolder(above: $0) }
+        XCTAssertNil(group(["/Users/me/.vscode/a", "/Users/me/Documents/a"]).removing(where: gone))
+        let left = group(["/Users/me/.vscode/a", "/Users/me/Documents/a", "/Users/me/b"]).removing(where: gone)
+        XCTAssertEqual(left?.files.map(\.id), ["/Users/me/Documents/a", "/Users/me/b"])
+    }
 
     func testCacheRowsForADotfolderItselfAreLeftOut() {
         func item(_ path: String) -> CleanupItem {
@@ -243,6 +288,7 @@ final class HomeDotfolderTests: XCTestCase {
         running: [String] = [],
         registered: Set<String> = [],
         commandDirectories: [URL]? = nil,
+        tools: HomeDotfolderAnalyzer.ToolLocations? = nil,
         mounts: MountTable = MountTable(mounts: [])
     ) async -> [HomeDotfolder] {
         await HomeDotfolderAnalyzer(
@@ -252,7 +298,7 @@ final class HomeDotfolderTests: XCTestCase {
                 runningExecutables: { running },
                 isRegistered: { registered.contains($0) }
             ),
-            toolLocations: .init(commandDirectories: commandDirectories ?? [bin], javaDirectories: [java]),
+            toolLocations: tools ?? .init(commandDirectories: commandDirectories ?? [bin], javaDirectories: [java]),
             mounts: { mounts }
         ).analyze(table: table)
     }
